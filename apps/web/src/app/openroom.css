@@ -1,0 +1,171 @@
+/* openroom layout, built from Bright UI tokens (src/styles/bright.css). */
+
+.or-loading {
+  display: grid;
+  place-items: center;
+  height: 100vh;
+}
+
+.or-main {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  height: 100vh;
+  overflow: hidden;
+}
+
+.or-people {
+  display: flex;
+  gap: var(--b-s-1);
+  margin-left: var(--b-s-2);
+}
+
+.or-body {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 380px;
+  min-height: 0;
+}
+
+/* ── canvas ─────────────────────────────────────────────── */
+
+.or-canvas {
+  position: relative;
+  min-height: 0;
+  border-top: 1px solid var(--b-line);
+}
+.or-canvas .tl-container {
+  --tl-font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif;
+  --tl-color-background: transparent;
+  background: transparent;
+}
+.or-canvas .tl-background {
+  background: transparent;
+}
+
+/* ── rail ───────────────────────────────────────────────── */
+
+.or-rail {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  border-top: 1px solid var(--b-line);
+  border-left: 1px solid var(--b-line);
+  background: var(--b-surface);
+}
+.or-rail-scroll {
+  overflow-y: auto;
+  padding: var(--b-s-4);
+}
+.or-rail-section + .or-rail-section {
+  margin-top: var(--b-s-5);
+}
+.or-rail-section .b-eyebrow {
+  margin-bottom: var(--b-s-2);
+}
+.or-rail-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  padding: var(--b-s-2) var(--b-s-3);
+  border: 0;
+  border-radius: var(--b-r-control);
+  background: transparent;
+  color: var(--b-ink);
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+  transition: background var(--b-dur) var(--b-ease);
+}
+.or-rail-row:hover {
+  background: var(--b-fill);
+}
+.or-rail-text {
+  font-size: var(--b-t-body, 17px);
+  line-height: 1.35;
+}
+.or-rail-meta {
+  font-size: var(--b-t-caption, 13px);
+  color: var(--b-ink-2);
+}
+.or-rail .b-composer-wrap {
+  padding: var(--b-s-3) var(--b-s-4) var(--b-s-4);
+}
+
+.or-empty {
+  color: var(--b-ink-2);
+  font-size: 15px;
+}
+
+/* ── transcript strip ───────────────────────────────────── */
+
+.or-strip {
+  border-top: 1px solid var(--b-line);
+  background: var(--b-surface);
+  padding: var(--b-s-2) var(--b-s-5) var(--b-s-3);
+}
+.or-strip-head {
+  display: flex;
+  align-items: center;
+  height: 36px;
+}
+.or-strip-scroll {
+  max-height: calc(3 * 1.5em + 2 * var(--b-s-1));
+  overflow-y: auto;
+  font-size: var(--b-t-body, 17px);
+  line-height: 1.5;
+  transition: max-height var(--b-dur) var(--b-ease);
+}
+.or-strip[data-expanded='true'] .or-strip-scroll {
+  max-height: 38vh;
+}
+.or-line {
+  margin: 0 0 var(--b-s-1);
+  padding: 0 var(--b-s-2);
+  border-radius: var(--b-r-control);
+}
+.or-line[data-final='false'] {
+  color: var(--b-ink-2);
+}
+.or-line[data-focus='true'] {
+  background: var(--b-fill);
+}
+.or-speaker {
+  display: inline-block;
+  min-width: 72px;
+  margin-right: var(--b-s-2);
+  font-weight: 600;
+}
+
+/* the quote that flies from the transcript to the rail */
+.or-ghost {
+  position: fixed;
+  z-index: 1000;
+  pointer-events: none;
+  color: var(--b-accent);
+  font-size: var(--b-t-body, 17px);
+  line-height: 1.5;
+}
+
+/* ── home ───────────────────────────────────────────────── */
+
+.or-home {
+  display: grid;
+  place-items: center;
+  height: 100vh;
+}
+.or-home-inner {
+  position: relative;
+  display: grid;
+  gap: var(--b-s-5);
+  width: min(720px, 100% - 48px);
+}
+.or-home-cmds {
+  display: flex;
+  gap: var(--b-s-2);
+  margin-top: calc(-1 * var(--b-s-3));
+}
+.or-error {
+  margin: 0;
+  color: var(--b-bad);
+  font-size: 15px;
+}

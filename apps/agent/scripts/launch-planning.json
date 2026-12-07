@@ -1,0 +1,18 @@
+[
+  { "speaker": "Anna", "text": "Okay, let's plan the launch of the new mobile checkout. We have about three weeks." },
+  { "speaker": "Marcus", "text": "Right now checkout goes from the app straight to the payments service, and that's where most of the timeouts happen." },
+  { "speaker": "Anna", "text": "So the risk is the payments service, not the app itself?" },
+  { "speaker": "Marcus", "text": "Yes. I'd put a queue between the app API and payments so a slow provider doesn't block the user." },
+  { "speaker": "Priya", "text": "If we add a queue we also need a webhook back from Stripe to confirm the payment, otherwise the order stays pending." },
+  { "speaker": "Marcus", "text": "Agreed, the order service listens to the Stripe webhook and marks the order as paid." },
+  { "speaker": "Anna", "text": "Okay, let's go with the queue. That's decided." },
+  { "speaker": "Priya", "text": "One thing, we can't ship before the fifteenth because the App Store review takes about a week." },
+  { "speaker": "Anna", "text": "Good point. Priya, can you submit the build for review by the eighth?" },
+  { "speaker": "Priya", "text": "Yes, I'll own the App Store submission." },
+  { "speaker": "Marcus", "text": "I'll build the queue and the webhook handler this sprint." },
+  { "speaker": "Anna", "text": "What about the old web checkout, do we keep it running in parallel?" },
+  { "speaker": "Marcus", "text": "I'm not sure yet, it depends on how many users are still on the old app version." },
+  { "speaker": "Anna", "text": "Claude, can you draw the new checkout flow as a diagram?" },
+  { "speaker": "Priya", "text": "And we should add an alert if the queue backs up for more than five minutes." },
+  { "speaker": "Anna", "text": "Great. Marcus, you own the alert too. Let's sync again on Thursday." }
+]

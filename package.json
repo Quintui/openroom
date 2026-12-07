@@ -1,0 +1,12 @@
+{
+  "name": "openroom",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "pnpm -r --parallel --filter ./apps/** dev",
+    "dev:agent": "pnpm --filter @openroom/agent dev",
+    "dev:web": "pnpm --filter @openroom/web dev",
+    "typecheck": "pnpm -r typecheck"
+  },
+  "packageManager": "pnpm@11.1.1"
+}

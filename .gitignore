@@ -1,0 +1,9 @@
+node_modules
+.mastra
+.env
+.env.local
+.next
+dist
+**/public/fonts/SF-Mono-*
+.DS_Store
+*.tsbuildinfo
