@@ -1,14 +1,18 @@
 import { EventEmitter } from 'node:events'
 import { randomUUID } from 'node:crypto'
-import type {
-  AgentStatus,
-  Board,
-  RailItem,
-  Room,
-  RoomEvent,
-  TranscriptSegment,
+import {
+  emptyBoard,
+  type Activity,
+  type AgentStatus,
+  type Note,
+  type Room,
+  type RoomEvent,
+  type TranscriptSegment,
 } from '@openroom/shared'
-import { layoutBoard } from './layout.ts'
+import { boardOps, type BoardOpName, type OpResult } from './board-ops.ts'
+import { layoutDiagram } from './layout.ts'
+
+const shortId = () => randomUUID().slice(0, 8)
 
 /**
  * In-memory rooms. One process, one meeting at a time is plenty for the video.
@@ -18,17 +22,16 @@ class RoomStore {
   private rooms = new Map<string, Room>()
   private bus = new EventEmitter().setMaxListeners(0)
 
-  create(init: Pick<Room, 'title' | 'meetingUrl' | 'source'>): Room {
+  create(init: Pick<Room, 'title' | 'meetingUrl' | 'source' | 'agent'>): Room {
     const room: Room = {
-      id: randomUUID().slice(0, 8),
-      title: init.title,
-      meetingUrl: init.meetingUrl,
-      source: init.source,
+      ...init,
+      id: shortId(),
       status: 'joining',
       participants: [],
       segments: [],
-      rail: [],
-      board: { title: init.title, nodes: [], edges: [] },
+      notes: [],
+      board: emptyBoard(),
+      activity: [],
       createdAt: Date.now(),
     }
     this.rooms.set(room.id, room)
@@ -62,20 +65,34 @@ class RoomStore {
     this.emit(roomId, { type: 'segment', segment })
   }
 
-  addRail(roomId: string, item: Omit<RailItem, 'id' | 'createdAt'>): RailItem {
+  addNote(roomId: string, note: Omit<Note, 'id' | 'createdAt'>): Note {
     const room = this.require(roomId)
-    const full: RailItem = { ...item, id: randomUUID().slice(0, 8), createdAt: Date.now() }
-    room.rail.push(full)
-    this.emit(roomId, { type: 'rail', item: full })
+    const full: Note = { ...note, id: shortId(), createdAt: Date.now() }
+    room.notes.push(full)
+    this.emit(roomId, { type: 'note', note: full })
     return full
   }
 
-  /** Apply a change to the semantic board, re-run layout, broadcast the result. */
-  async updateBoard(roomId: string, mutate: (board: Board) => void) {
+  /**
+   * Run one board op (a tool call from the slow loop, or a scripted step),
+   * re-run the diagram layout if needed, broadcast, and log the activity.
+   */
+  async applyOp(roomId: string, name: BoardOpName, rawInput: unknown) {
     const room = this.require(roomId)
-    mutate(room.board)
-    room.board = await layoutBoard(room.board)
-    this.emit(roomId, { type: 'board', board: room.board })
+    const def = boardOps[name]
+    const input = def.input.parse(rawInput)
+    const apply = def.apply as (room: Room, input: unknown, nowMs: number) => OpResult
+    const result = apply(room, input, this.nowMs(room))
+    if (!result) return { ok: true, changed: false }
+
+    if (result.target === 'diagram') room.board.diagram = layoutDiagram(room.board.diagram)
+    if (result.notes) for (const note of result.notes) this.emit(roomId, { type: 'note', note })
+    else this.emit(roomId, { type: 'board', board: room.board })
+
+    const activity: Activity = { id: shortId(), atMs: this.nowMs(room), text: result.text, target: result.target }
+    room.activity.push(activity)
+    this.emit(roomId, { type: 'activity', activity })
+    return { ok: true, changed: true }
   }
 
   setStatus(roomId: string, status: AgentStatus) {
@@ -88,6 +105,12 @@ class RoomStore {
   subscribe(roomId: string, listener: (event: RoomEvent) => void) {
     this.bus.on(roomId, listener)
     return () => this.bus.off(roomId, listener)
+  }
+
+  /** Meeting time "now": just after the newest final segment started. */
+  private nowMs(room: Room) {
+    const last = room.segments.findLast(s => s.final)
+    return last ? last.startMs + 1 : 0
   }
 
   private emit(roomId: string, event: RoomEvent) {

@@ -6,6 +6,7 @@ import type { BoardRequestContext } from '../mastra/tools/board-tools.ts'
 import { MockMeeting } from '../meeting/mock.ts'
 import { VexaMeeting } from '../meeting/vexa.ts'
 import type { MeetingCallbacks, MeetingSource } from '../meeting/types.ts'
+import { ScriptedAgent } from './scripted-agent.ts'
 import { rooms } from './store.ts'
 
 const SLOW_LOOP_MS = Number(process.env.OPENROOM_SLOW_LOOP_MS ?? 25_000)
@@ -17,21 +18,27 @@ const ADDRESSED = /\b(claude|openroom)\b[,:]?\s*/i
  * Runs one meeting: the meeting source feeds transcript segments in, and two
  * loops turn them into the board.
  *
- *   fast loop  every finished sentence → Haiku → highlights / decisions / actions
- *   slow loop  every ~25 s or on "Claude, …" → Opus with board tools → diagram
+ *   fast loop  every finished sentence → Haiku → decisions, actions, questions, numbers
+ *   slow loop  every ~25 s or on "Claude, …" → Opus with board tools → topic,
+ *              diagram, comparisons, timeline
+ *
+ * Mock meetings without an API key replay a recorded agent run instead
+ * (room/scripted-agent.ts), through the same store calls.
  */
 export class RoomController {
   private source: MeetingSource
+  private scripted?: ScriptedAgent
   private fastQueue: Promise<void> = Promise.resolve()
   private slowTimer?: NodeJS.Timeout
   private slowRunning = false
   private lastBoardSegment = -1
   private pendingAsk?: string
+  private ended = false
 
   constructor(
     private mastra: Mastra,
     private room: Room,
-    opts: CreateRoomBody,
+    private opts: CreateRoomBody,
   ) {
     const cb: MeetingCallbacks = {
       onJoined: () => void this.onJoined(),
@@ -47,19 +54,24 @@ export class RoomController {
         this.source = new VexaMeeting(cb, opts.meetingUrl)
         break
       default:
-        // TODO: Recall adapter (hosted plan B) — see README "Meeting connection"
+        // TODO: Recall adapter (hosted plan B) — see README "Joining a real meeting"
         throw new Error(`Meeting source "${opts.source}" is not implemented yet`)
     }
+    if (room.agent === 'scripted') this.scripted = new ScriptedAgent(room.id, opts.speed)
   }
 
   async start() {
+    await this.scripted?.load(this.opts.script)
     await this.source.start()
-    this.slowTimer = setInterval(() => void this.runSlowLoop(), SLOW_LOOP_MS)
+    if (!this.scripted) this.slowTimer = setInterval(() => void this.runSlowLoop(), SLOW_LOOP_MS)
   }
 
   async end() {
+    if (this.ended) return
+    this.ended = true
     clearInterval(this.slowTimer)
-    await this.runSlowLoop() // one last pass so the board is complete
+    if (this.scripted) await this.scripted.drain()
+    else await this.runSlowLoop() // one last pass so the board is complete
     await this.source.stop()
     rooms.setStatus(this.room.id, 'ended')
   }
@@ -74,7 +86,7 @@ export class RoomController {
     rooms.setStatus(this.room.id, 'listening')
     const base = process.env.PUBLIC_BOARD_URL ?? 'http://localhost:3000'
     await this.source.postChat(
-      `Hi, I'm openroom. I'm listening and drawing along. Live board: ${base}/r/${this.room.id}`,
+      `Hi, I'm openroom. I'm listening and keeping a live board of this call: ${base}/r/${this.room.id}`,
     )
   }
 
@@ -82,12 +94,13 @@ export class RoomController {
     rooms.upsertSegment(this.room.id, segment)
     if (!segment.final) return
 
-    const ask = segment.text.match(ADDRESSED)
-    if (ask) {
+    if (this.scripted) return this.scripted.onFinal(segment)
+
+    if (ADDRESSED.test(segment.text)) {
       this.pendingAsk = `${segment.speaker}: ${segment.text}`
       void this.runSlowLoop()
     }
-    // Serialize fast-loop calls so rail items arrive in transcript order.
+    // Serialize fast-loop calls so notes arrive in transcript order.
     this.fastQueue = this.fastQueue.then(() => this.runFastLoop(segment)).catch(err =>
       this.mastra.getLogger()?.error('fast loop failed', { err }),
     )
@@ -97,8 +110,7 @@ export class RoomController {
 
   private async runFastLoop(segment: TranscriptSegment) {
     const room = rooms.require(this.room.id)
-    const finals = room.segments.filter(s => s.final)
-    const window = finals.slice(-FAST_WINDOW)
+    const window = room.segments.filter(s => s.final).slice(-FAST_WINDOW)
 
     const agent = this.mastra.getAgentById('highlighter')
     const res = await agent.generate(
@@ -108,8 +120,8 @@ export class RoomController {
         '',
         `Newest segment to judge: [${segment.id}] ${segment.speaker}: ${segment.text}`,
         '',
-        'Already on the rail:',
-        ...(room.rail.length ? room.rail.map(r => `- ${r.kind}: ${r.text}`) : ['(nothing yet)']),
+        'Notes so far:',
+        ...(room.notes.length ? room.notes.map(n => `- ${n.kind}: ${n.value ?? ''} ${n.text}`) : ['(none yet)']),
       ].join('\n'),
       {
         structuredOutput: { schema: HighlighterOutput },
@@ -120,14 +132,14 @@ export class RoomController {
     for (const item of res.object?.items ?? []) {
       // Keep the underline honest: the quote must really be in the segment.
       const quote = segment.text.includes(item.quote) ? item.quote : segment.text
-      rooms.addRail(this.room.id, { ...item, quote, segmentId: segment.id })
+      rooms.addNote(this.room.id, { ...item, quote, segmentId: segment.id })
     }
   }
 
   // ── slow loop ─────────────────────────────────────────────────────────────
 
   private async runSlowLoop() {
-    if (this.slowRunning) return
+    if (this.slowRunning || this.scripted) return
     const room = rooms.require(this.room.id)
     const finals = room.segments.filter(s => s.final)
     const newest = finals.length - 1
@@ -143,18 +155,31 @@ export class RoomController {
       const requestContext = new RequestContext<BoardRequestContext>()
       requestContext.set('roomId', this.room.id)
 
-      const { title, nodes, edges } = room.board
+      const { diagram, ...rest } = room.board
+      const board = {
+        ...rest,
+        diagram: {
+          title: diagram.title,
+          nodes: diagram.nodes.map(({ x, y, ...n }) => n),
+          edges: diagram.edges.map(({ points, labelAt, ...e }) => e),
+        },
+      }
+      const openQuestions = room.notes.filter(n => n.kind === 'question' && !n.answer)
+
       const agent = this.mastra.getAgentById('board-agent')
       const stream = await agent.stream(
         [
-          `Board now: ${JSON.stringify({ title, nodes: nodes.map(({ x, y, ...n }) => n), edges })}`,
+          `Board now: ${JSON.stringify(board)}`,
+          '',
+          'Open questions:',
+          ...(openQuestions.length ? openQuestions.map(q => `- [${q.id}] ${q.text}`) : ['(none)']),
           '',
           'Transcript (oldest first):',
           ...finals.slice(-BOARD_WINDOW).map(s => `[${s.id}] ${s.speaker}: ${s.text}`),
           '',
-          ask ? `Someone asked you directly: "${ask}"` : 'Update the board if something new and drawable was said.',
+          ask ? `Someone asked you directly: "${ask}"` : 'Update the board if something new happened.',
         ].join('\n'),
-        { requestContext, maxSteps: 16, modelSettings: { reasoning: 'low' } },
+        { requestContext, maxSteps: 24, modelSettings: { reasoning: 'low' } },
       )
       for await (const chunk of stream.fullStream) {
         if (chunk.type === 'tool-call') rooms.setStatus(this.room.id, 'drawing')
@@ -171,7 +196,16 @@ export class RoomController {
 const controllers = new Map<string, RoomController>()
 
 export async function openRoom(mastra: Mastra, body: CreateRoomBody) {
-  const room = rooms.create({ title: body.title, meetingUrl: body.meetingUrl, source: body.source })
+  const scripted = body.source === 'mock' && (body.agent === 'scripted' || !process.env.ANTHROPIC_API_KEY)
+  if (scripted && body.agent !== 'scripted') {
+    console.warn('[openroom] No ANTHROPIC_API_KEY: replaying the scripted agent run for this mock meeting.')
+  }
+  const room = rooms.create({
+    title: body.title,
+    meetingUrl: body.meetingUrl,
+    source: body.source,
+    agent: scripted ? 'scripted' : 'live',
+  })
   const controller = new RoomController(mastra, room, body)
   controllers.set(room.id, controller)
   await controller.start()

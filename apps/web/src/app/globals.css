@@ -1,12 +1,192 @@
-*,
-*::before,
-*::after {
-  box-sizing: border-box;
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+
+/*
+ * shadcn/ui on Bright UI tokens (src/styles/bright.css, loaded first in layout.tsx):
+ * flat surfaces one tone step apart, hairlines, SF Pro + SF Mono, one blue accent, no shadows.
+ */
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  --font-sans: var(--b-sans);
+  --font-heading: var(--b-sans);
+  --font-mono: var(--b-mono);
+
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+
+  /* Bright tokens that shadcn has no name for */
+  --color-plane: var(--b-bg);
+  --color-surface: var(--b-surface);
+  --color-surface-2: var(--b-surface-2);
+  --color-fill: var(--b-fill);
+  --color-fill-2: var(--b-fill-2);
+  --color-ink: var(--b-ink);
+  --color-ink-2: var(--b-ink-2);
+  --color-ink-3: var(--b-ink-3);
+  --color-line: var(--b-line);
+  --color-line-2: var(--b-line-2);
+  --color-brand: var(--b-accent-bright);
+  --color-brand-soft: var(--b-accent-soft);
+  --color-good: var(--b-good);
+  --color-good-soft: var(--b-good-soft);
+  --color-bad: var(--b-bad);
+  --color-bad-soft: var(--b-bad-soft);
+  --color-warn: var(--b-warn);
+  --color-warn-soft: var(--b-warn-soft);
+
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: var(--radius);
+  --radius-xl: 12px;
+  --radius-2xl: 14px;
+
+  --ease-bright: var(--b-ease);
 }
 
-html,
-body {
-  margin: 0;
-  height: 100%;
-  background: var(--b-surface, #fbfbf9);
+:root {
+  --background: var(--b-surface);
+  --foreground: var(--b-ink);
+  --card: var(--b-surface);
+  --card-foreground: var(--b-ink);
+  --popover: var(--b-surface);
+  --popover-foreground: var(--b-ink);
+  --primary: var(--b-accent);
+  --primary-foreground: var(--b-on-accent);
+  --secondary: var(--b-surface-2);
+  --secondary-foreground: var(--b-ink);
+  --muted: var(--b-surface-2);
+  --muted-foreground: var(--b-ink-2);
+  --accent: var(--b-fill);
+  --accent-foreground: var(--b-ink);
+  --destructive: var(--b-bad);
+  --border: var(--b-line);
+  --input: var(--b-line-2);
+  --ring: var(--b-accent-bright);
+  --chart-1: var(--b-accent-bright);
+  --chart-2: var(--b-ink);
+  --chart-3: var(--b-ink-2);
+  --chart-4: var(--b-good);
+  --chart-5: var(--b-ink-3);
+  --sidebar: var(--b-bg);
+  --sidebar-foreground: var(--b-ink);
+  --sidebar-primary: var(--b-accent);
+  --sidebar-primary-foreground: var(--b-on-accent);
+  --sidebar-accent: var(--b-fill);
+  --sidebar-accent-foreground: var(--b-ink);
+  --sidebar-border: var(--b-line);
+  --sidebar-ring: var(--b-accent-bright);
+  --radius: 10px;
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  html {
+    @apply font-sans;
+    -webkit-font-smoothing: antialiased;
+    letter-spacing: -0.011em;
+  }
+  body {
+    @apply bg-background text-foreground;
+  }
+}
+
+/* Bright is flat: nothing casts a shadow */
+[data-slot="card"],
+[data-slot="button"],
+[data-slot="input"],
+[data-slot="textarea"],
+[data-slot="hover-card-content"],
+[data-slot="tooltip-content"],
+[data-slot="dropdown-menu-content"] {
+  box-shadow: none;
+}
+
+@layer utilities {
+  /* mono uppercase labels: "NOW DISCUSSING", "DEC 8", "02:14" */
+  .eyebrow {
+    font-family: var(--b-mono);
+    font-size: 13px;
+    font-weight: 500;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--b-ink-2);
+  }
+  .tabular {
+    font-variant-numeric: tabular-nums;
+  }
+  /* the board's canvas: a faint dot grid */
+  .canvas-dots {
+    background-color: var(--b-surface);
+    background-image: radial-gradient(circle at 1px 1px, rgb(0 0 0 / 0.075) 1px, transparent 0);
+    background-size: 22px 22px;
+  }
+  /* one blue stroke under the exact words (Bright "Highlight") */
+  .quote-mark {
+    text-decoration-line: underline;
+    text-decoration-color: var(--b-accent-bright);
+    text-decoration-thickness: 2px;
+    text-underline-offset: 4px;
+    text-decoration-skip-ink: none;
+  }
+}
+
+/* Bright motion: fade + 8px rise + blur clearing, 260ms */
+@keyframes rise {
+  from { opacity: 0; transform: translateY(8px); filter: blur(4px); }
+  to { opacity: 1; transform: none; filter: none; }
+}
+@keyframes draw {
+  from { stroke-dashoffset: 1; }
+  to { stroke-dashoffset: 0; }
+}
+@keyframes flash {
+  0% { box-shadow: 0 0 0 0 transparent; }
+  20% { box-shadow: 0 0 0 3px var(--b-accent-soft); }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+@keyframes caret {
+  50% { opacity: 0; }
+}
+.animate-rise { animation: rise 260ms var(--b-ease) both; }
+.animate-draw { animation: draw 520ms var(--b-ease) both; }
+/* a block Claude just changed: a soft blue ring that fades out (an outline, not a shadow) */
+.animate-flash { animation: flash 1600ms var(--b-ease); }
+.caret::after { content: ""; display: inline-block; width: 2px; height: 1em; margin-left: 2px; vertical-align: -0.15em; background: var(--b-ink-3); animation: caret 1s steps(1) infinite; }
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-rise, .animate-draw, .animate-flash { animation: none; }
 }

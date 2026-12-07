@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "mastra dev",
+    "dev": "rm -rf .mastra ../../packages/shared/node_modules/.cache && mastra dev",
     "build": "mastra build",
     "start": "mastra start",
     "typecheck": "tsc --noEmit"
@@ -11,7 +11,6 @@
   "dependencies": {
     "@mastra/core": "1.87.0",
     "@openroom/shared": "workspace:*",
-    "elkjs": "0.12.2",
     "zod": "4.6.7"
   },
   "devDependencies": {

@@ -1,10 +1,15 @@
 # openroom
 
-An open-source AI meeting participant. It joins your Google Meet and posts one link in the chat. Everyone opens the link and sees a live board. The board has:
+An open-source AI meeting participant. It joins your Google Meet and posts one link in the chat. Everyone opens it and watches the conversation turn into a board:
 
-- the transcript,
-- the decisions, action items, key points and open questions, each linked back to the exact words it came from,
-- a diagram that Claude draws and updates as the conversation moves.
+- **Now discussing**: the current topic in one sentence, and the agenda so far (each topic as wide as the time spent on it)
+- **Diagram**: how the thing you're discussing works, redrawn as the plan changes
+- **Decisions**, **action items** (owner and due date), **open questions** (marked answered when someone answers them)
+- **Options**: alternatives side by side, with the criteria people mentioned and the chosen one marked
+- **Timeline**: every date and deadline that came up
+- **Key numbers**: the figures that matter
+
+Everything links back to the exact words it came from: hover a decision and its sentence lights up in the transcript. When a new note lands, its quote flies from the transcript onto the board, and Claude's changes show up inline in the transcript ("Claude updated the board · Added Payment queue to the diagram"). Export it all as Markdown after the call.
 
 ![The board after a replayed planning call](docs/board.png)
 
@@ -14,24 +19,29 @@ An open-source AI meeting participant. It joins your Google Meet and posts one l
 Google Meet ──► meeting bot (Vexa) ──► transcript segments
                                             │
                      apps/agent (Mastra)    ▼
-              ┌──────────── fast loop: Haiku, every final segment
-              │             → highlights, decisions, actions, questions (with the quote)
+              ┌──────────── fast loop: Haiku, every finished sentence
+              │             → decisions, action items, questions, numbers (with the quote)
               ├──────────── slow loop: Opus + board tools, every ~25 s or "Claude, …"
-              │             → upsert_node / connect / remove_node / set_board_title
+              │             → set_topic, upsert_node / connect, set_comparison,
+              │               add_milestone, resolve_question …
               ▼
-        room store ──► ELK layout ──► SSE /rooms/:id/events
+        room store ──► diagram layout ──► SSE /rooms/:id/events
                                             │
-                     apps/web (Next + tldraw)  ▼
-                         board · rail · live transcript
+                     apps/web (Next + shadcn/ui)  ▼
+               transcript · now discussing · diagram · notes · options · timeline
 ```
 
 | Path | What it is |
 | --- | --- |
-| `apps/agent` | Mastra server: agents, board tools, rooms, SSE, meeting sources |
+| `apps/agent/src/room/board-ops.ts` | Everything the slow loop can do to the board. The Mastra tools and the scripted replay both go through it. |
+| `apps/agent/src/room/layout.ts` | Places the diagram like a whiteboard: left to right, wrapping into rows, right-angle arrows |
+| `apps/agent/src/room/controller.ts` | One meeting: the meeting source, the fast loop and the slow loop |
 | `apps/agent/src/meeting` | `mock` (replays a scripted call) and `vexa` (real Google Meet). Recall is still to do. |
-| `apps/agent/scripts` | Scripted calls for the mock source |
-| `apps/web` | The board: Next.js, tldraw, the Bright UI kit |
-| `packages/shared` | Zod schemas for rooms, segments, rail items, the board, and events |
+| `apps/agent/scripts` | Scripted calls, plus a recorded agent run for each (`*.agent.json`) |
+| `apps/web/src/components/room` | The board: transcript panel, board blocks, diagram, header |
+| `packages/shared` | Zod schemas for rooms, notes, the board and the events |
+
+The UI is [shadcn/ui](https://ui.shadcn.com) themed with the Bright UI tokens (`apps/web/src/styles/bright.css`, mapped in `globals.css`): flat surfaces, hairlines, SF Pro and SF Mono, one blue accent.
 
 ## Run it
 
@@ -42,24 +52,18 @@ cp apps/web/.env.example apps/web/.env.local
 pnpm dev                                     # agent on :4111, board on :3000
 ```
 
-Open http://localhost:3000 and pick **Replay a demo meeting**. The mock source replays `scripts/launch-planning.json` at speaking pace: partial lines first, then final lines, the same way a streaming speech-to-text service sends them. Every take is identical, which is what you want when recording.
+Open http://localhost:3000 and pick **Replay a demo meeting**. The mock source replays `scripts/launch-planning.json` at speaking pace: partial lines first, then final lines, the same way a streaming speech-to-text service sends them.
 
-Without an API key the transcript still streams, but the rail and the board stay empty. To check the UI without spending tokens:
-
-```bash
-curl -X POST localhost:4111/rooms -H 'content-type: application/json' -d '{"source":"mock","speed":8}'
-# after the replay finishes:
-curl -X POST localhost:4111/rooms/<id>/dev/fixture     # dev only: a sample board and rail
-```
+**Without an API key**, a mock meeting replays the recorded agent run in `scripts/launch-planning.agent.json` instead of calling Claude. It goes through the same board ops, status changes and timing as a live run, so the whole board builds up, and it's identical every take, which is what you want when recording. The header shows **Replay** when this is on. Pass `"agent": "scripted"` to force it even with a key.
 
 ### API
 
 | Route | |
 | --- | --- |
-| `POST /rooms` | `{ source: "mock" \| "vexa", meetingUrl?, title?, script?, speed? }` returns `{ id, url }` |
+| `POST /rooms` | `{ source: "mock" \| "vexa", meetingUrl?, title?, script?, speed?, agent? }` returns `{ id, url }` |
 | `GET /rooms/:id` | room snapshot |
-| `GET /rooms/:id/events` | SSE: `snapshot`, then `segment` / `rail` / `board` / `status` / `participants` |
-| `POST /rooms/:id/ask` | `{ text }`: ask Claude to draw something (the board's composer uses this) |
+| `GET /rooms/:id/events` | SSE: `snapshot`, then `segment` / `note` / `board` / `activity` / `status` / `participants` |
+| `POST /rooms/:id/ask` | `{ text }`: ask Claude to add something (the board's ask box uses this) |
 
 ## Joining a real meeting
 
@@ -94,6 +98,6 @@ Swap the slow loop to Sonnet in `apps/agent/src/mastra/agents/board-agent.ts` to
 
 ## Notes
 
-- tldraw shows a "Get a license for production" badge until you set `NEXT_PUBLIC_TLDRAW_LICENSE_KEY`.
 - Rooms live in memory. Restarting the agent, or a `mastra dev` hot reload, clears them.
-- The UI uses the Bright UI kit (`apps/web/src/styles`, `apps/web/src/components/bright.tsx`). The SF Mono font files are gitignored; copy them in with the kit's `scripts/copy-sf-mono.sh public/fonts`.
+- `pnpm dev` in `apps/agent` clears Mastra's cached build of `packages/shared` on start. If you change the shared schemas while it runs, restart it.
+- The SF Mono font files are gitignored; copy them in with the Bright UI kit's `scripts/copy-sf-mono.sh public/fonts` (it falls back to the system mono).

@@ -3,10 +3,17 @@ import { z } from 'zod'
 /**
  * The contract between the agent server and the board.
  *
- * The agent never draws pixels. It works on a small semantic board (nodes + edges)
- * and a rail of extracted items. The web app renders that model with tldraw.
- * Every item keeps the id of the transcript segment that caused it, so the board
- * can jump from a sticky note back to the exact sentence.
+ * The agent never draws pixels. It keeps a small, typed model of the meeting and
+ * the web app renders it:
+ *
+ *   notes     fast loop (every finished sentence): decisions, action items,
+ *             open questions, key numbers
+ *   board     slow loop (every ~25 s or "Claude, …"): the current topic and the
+ *             agenda so far, a diagram, option comparisons, a timeline
+ *   activity  a log of what Claude changed, shown inline in the transcript
+ *
+ * Everything keeps the id of the transcript segment it came from, so the board
+ * can jump from any item back to the exact words.
  */
 
 // ── Transcript ──────────────────────────────────────────────────────────────
@@ -22,74 +29,158 @@ export const TranscriptSegment = z.object({
 })
 export type TranscriptSegment = z.infer<typeof TranscriptSegment>
 
-// ── Rail (fast loop output) ─────────────────────────────────────────────────
+// ── Notes (fast loop) ───────────────────────────────────────────────────────
 
-export const RailKind = z.enum(['highlight', 'decision', 'action', 'question'])
-export type RailKind = z.infer<typeof RailKind>
+export const NoteKind = z.enum(['decision', 'action', 'question', 'number'])
+export type NoteKind = z.infer<typeof NoteKind>
 
-export const RailItem = z.object({
+export const Note = z.object({
   id: z.string(),
-  kind: RailKind,
+  kind: NoteKind,
+  /** short rewrite shown on the board */
   text: z.string(),
-  /** only for actions */
+  /** action: who does it */
   owner: z.string().optional(),
-  /** the segment this came from (provenance) */
+  /** action: when, as said ("Dec 8", "Thursday") */
+  due: z.string().optional(),
+  /** number: the figure itself ("40%", "5 min") */
+  value: z.string().optional(),
+  /** provenance: the segment this came from … */
   segmentId: z.string(),
-  /** the exact words inside that segment to underline */
+  /** … and the exact words in it to underline */
   quote: z.string(),
+  /** question: set when someone answered it later */
+  answer: z.object({ text: z.string(), segmentId: z.string() }).optional(),
   createdAt: z.number(),
 })
-export type RailItem = z.infer<typeof RailItem>
+export type Note = z.infer<typeof Note>
 
-// ── Board (slow loop output) ────────────────────────────────────────────────
+// ── Board (slow loop) ───────────────────────────────────────────────────────
 
-export const NodeKind = z.enum(['box', 'note', 'decision', 'person', 'risk'])
-export type NodeKind = z.infer<typeof NodeKind>
+export const Topic = z.object({
+  id: z.string(),
+  title: z.string(),
+  /** one sentence: where the conversation is on this topic */
+  gist: z.string(),
+  startMs: z.number(),
+})
+export type Topic = z.infer<typeof Topic>
 
-export const BoardNode = z.object({
+export const DiagramNodeKind = z.enum(['step', 'service', 'store', 'person', 'external', 'decision', 'risk'])
+export type DiagramNodeKind = z.infer<typeof DiagramNodeKind>
+
+/** Diagram node size in board pixels (the server lays out, the board draws). */
+export const DIAGRAM_NODE = { w: 168, h: 60 } as const
+
+export const Point = z.object({ x: z.number(), y: z.number() })
+export type Point = z.infer<typeof Point>
+
+export const DiagramNode = z.object({
   id: z.string(),
   label: z.string(),
-  kind: NodeKind,
-  /** optional group / lane the node belongs to */
-  group: z.string().optional(),
-  /** provenance: segment ids that support this node */
+  kind: DiagramNodeKind,
+  /** a few words under the label */
+  detail: z.string().optional(),
   segmentIds: z.array(z.string()).default([]),
-  /** layout, filled in by the server */
+  /** layout, filled in by the server (top-left corner) */
   x: z.number().optional(),
   y: z.number().optional(),
 })
-export type BoardNode = z.infer<typeof BoardNode>
+export type DiagramNode = z.infer<typeof DiagramNode>
 
-export const BoardEdge = z.object({
+export const DiagramEdge = z.object({
   id: z.string(),
   from: z.string(),
   to: z.string(),
   label: z.string().optional(),
+  /** routed by the server: start, bends, end */
+  points: z.array(Point).optional(),
+  /** where the label goes, filled in by the server */
+  labelAt: Point.optional(),
 })
-export type BoardEdge = z.infer<typeof BoardEdge>
+export type DiagramEdge = z.infer<typeof DiagramEdge>
+
+export const Diagram = z.object({
+  title: z.string(),
+  nodes: z.array(DiagramNode),
+  edges: z.array(DiagramEdge),
+  width: z.number().default(0),
+  height: z.number().default(0),
+})
+export type Diagram = z.infer<typeof Diagram>
+
+export const Comparison = z.object({
+  id: z.string(),
+  title: z.string(),
+  options: z.array(z.object({ label: z.string(), chosen: z.boolean().default(false) })),
+  /** one row per criterion, one cell per option (same order as options) */
+  rows: z.array(z.object({ criterion: z.string(), cells: z.array(z.string()) })),
+  segmentIds: z.array(z.string()).default([]),
+})
+export type Comparison = z.infer<typeof Comparison>
+
+export const Milestone = z.object({
+  id: z.string(),
+  /** as shown: "Dec 8", "Thursday", "end of Q1" */
+  date: z.string(),
+  /** sort key, e.g. 20261208; relative dates get a best guess */
+  order: z.number(),
+  text: z.string(),
+  owner: z.string().optional(),
+  segmentId: z.string(),
+})
+export type Milestone = z.infer<typeof Milestone>
 
 export const Board = z.object({
-  title: z.string(),
-  nodes: z.array(BoardNode),
-  edges: z.array(BoardEdge),
+  topics: z.array(Topic),
+  diagram: Diagram,
+  comparisons: z.array(Comparison),
+  milestones: z.array(Milestone),
 })
 export type Board = z.infer<typeof Board>
+
+export const emptyBoard = (): Board => ({
+  topics: [],
+  diagram: { title: '', nodes: [], edges: [], width: 0, height: 0 },
+  comparisons: [],
+  milestones: [],
+})
+
+// ── Activity ────────────────────────────────────────────────────────────────
+
+export const ActivityTarget = z.enum(['topic', 'diagram', 'comparison', 'timeline', 'notes'])
+export type ActivityTarget = z.infer<typeof ActivityTarget>
+
+export const Activity = z.object({
+  id: z.string(),
+  /** meeting time it happened at (ms since start), to place it in the transcript */
+  atMs: z.number(),
+  text: z.string(),
+  target: ActivityTarget,
+})
+export type Activity = z.infer<typeof Activity>
 
 // ── Room ────────────────────────────────────────────────────────────────────
 
 export const AgentStatus = z.enum(['joining', 'listening', 'thinking', 'drawing', 'ended'])
 export type AgentStatus = z.infer<typeof AgentStatus>
 
+export const MeetingSourceKind = z.enum(['mock', 'vexa', 'recall'])
+export type MeetingSourceKind = z.infer<typeof MeetingSourceKind>
+
 export const Room = z.object({
   id: z.string(),
   title: z.string(),
   meetingUrl: z.string().optional(),
-  source: z.enum(['mock', 'vexa', 'recall']),
+  source: MeetingSourceKind,
+  /** live = Claude; scripted = a replayed agent run (mock meetings without an API key) */
+  agent: z.enum(['live', 'scripted']),
   status: AgentStatus,
   participants: z.array(z.string()),
   segments: z.array(TranscriptSegment),
-  rail: z.array(RailItem),
+  notes: z.array(Note),
   board: Board,
+  activity: z.array(Activity),
   createdAt: z.number(),
 })
 export type Room = z.infer<typeof Room>
@@ -99,8 +190,9 @@ export type Room = z.infer<typeof Room>
 export type RoomEvent =
   | { type: 'snapshot'; room: Room }
   | { type: 'segment'; segment: TranscriptSegment }
-  | { type: 'rail'; item: RailItem }
+  | { type: 'note'; note: Note }
   | { type: 'board'; board: Board }
+  | { type: 'activity'; activity: Activity }
   | { type: 'status'; status: AgentStatus }
   | { type: 'participants'; participants: string[] }
 
@@ -109,12 +201,14 @@ export type RoomEvent =
 export const CreateRoomBody = z.object({
   /** Google Meet URL. Optional for the mock source. */
   meetingUrl: z.string().url().optional(),
-  source: z.enum(['mock', 'vexa', 'recall']).default('mock'),
+  source: MeetingSourceKind.default('mock'),
   title: z.string().default('Untitled meeting'),
   /** mock only: which script in apps/agent/scripts to replay */
   script: z.string().optional(),
   /** mock only: playback speed multiplier */
   speed: z.number().positive().optional(),
+  /** mock only: force the scripted agent even when an API key is set */
+  agent: z.enum(['live', 'scripted']).optional(),
 })
 export type CreateRoomBody = z.infer<typeof CreateRoomBody>
 

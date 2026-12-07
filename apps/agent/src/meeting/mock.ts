@@ -11,7 +11,7 @@ import type { MeetingCallbacks, MeetingSource } from './types.ts'
  */
 type ScriptLine = { speaker: string; text: string; pauseMs?: number }
 
-const SCRIPTS_DIR = process.env.OPENROOM_SCRIPTS_DIR
+export const SCRIPTS_DIR = process.env.OPENROOM_SCRIPTS_DIR
   ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../scripts')
 
 export class MockMeeting implements MeetingSource {
