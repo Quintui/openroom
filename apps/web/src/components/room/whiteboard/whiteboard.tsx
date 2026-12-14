@@ -1,6 +1,6 @@
 'use client'
 
-import { createContext, useContext, useEffect, useRef, useState } from 'react'
+import { createContext, useContext, useEffect, useEffectEvent, useRef, useState } from 'react'
 import {
   Box,
   createShapeId,
@@ -146,6 +146,10 @@ export default function Whiteboard({ room, onAsk }: { room: Room; onAsk: () => v
  * in the last few seconds.
  */
 function useAutoFollow(editor: Editor | null, focus: ReturnType<typeof useFocus>) {
+  // Read `focus` through an effect event: its value changes on every tab
+  // switch and hover, and re-running the effect would fit the whole board
+  // again, undoing a reveal that is still animating.
+  const following = useEffectEvent((): boolean => focus.following())
   useEffect(() => {
     if (!editor) return
     let lastCamera: string | null = null
@@ -160,12 +164,12 @@ function useAutoFollow(editor: Editor | null, focus: ReturnType<typeof useFocus>
       const cam = JSON.stringify(claude.camera)
       const moved = lastCamera !== null && cam !== lastCamera
       lastCamera = cam
-      if (moved && focus.following() && editor.getInstanceState().followingUserId !== CLAUDE) {
+      if (moved && following() && editor.getInstanceState().followingUserId !== CLAUDE) {
         editor.startFollowingUser(CLAUDE)
       }
     }, 400)
     return () => clearInterval(t)
-  }, [editor, focus])
+  }, [editor])
 }
 
 // ── editor setup ────────────────────────────────────────────────────────────
