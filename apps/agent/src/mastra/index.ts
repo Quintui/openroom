@@ -8,6 +8,9 @@ import { rooms } from '../room/store.ts'
 
 // meetings saved before the last restart
 rooms.load()
+
+// One meeting's late async work failing must never take the other meetings down with it.
+process.on('unhandledRejection', err => console.error('[openroom] unhandled rejection', err))
 // the shared whiteboard (tldraw sync), next to the API
 startCanvasServer()
 

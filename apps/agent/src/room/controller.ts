@@ -82,6 +82,8 @@ export class RoomController {
   private lastBoardSegment = -1
   private pendingAsk?: string
   private ended = false
+  /** the meeting was deleted: drop any late work instead of touching a room that's gone */
+  private gone = false
   private teammateTimer?: NodeJS.Timeout
   private teammateRunning = false
   private lastTeammateSegment = -1
@@ -132,7 +134,15 @@ export class RoomController {
     if (this.scripted) await this.scripted.drain()
     else await this.runSlowLoop() // one last pass so the board is complete
     await this.source.stop()
-    rooms.setStatus(this.room.id, 'ended')
+    if (!this.gone) rooms.setStatus(this.room.id, 'ended')
+  }
+
+  /** The meeting was deleted. Stop the timers; runs already in flight finish quietly. */
+  dispose() {
+    this.gone = true
+    this.ended = true
+    clearInterval(this.slowTimer)
+    clearInterval(this.teammateTimer)
   }
 
   /** Someone typed in the board's "Ask Claude" box. */
@@ -180,6 +190,7 @@ export class RoomController {
   // ── fast loop ─────────────────────────────────────────────────────────────
 
   private async runFastLoop(segment: TranscriptSegment) {
+    if (this.gone) return
     const room = rooms.require(this.room.id)
     const window = room.segments.filter(s => s.final).slice(-FAST_WINDOW)
 
@@ -214,7 +225,7 @@ export class RoomController {
   // ── teammate ──────────────────────────────────────────────────────────────
 
   private async runTeammate() {
-    if (!TEAMMATE || this.scripted || this.teammateRunning) return
+    if (!TEAMMATE || this.scripted || this.teammateRunning || this.gone) return
     const room = rooms.require(this.room.id)
     const finals = room.segments.filter(s => s.final)
     const newest = finals.length - 1
@@ -298,6 +309,7 @@ export class RoomController {
       this.mastra.getLogger()?.error('teammate failed', { err })
     } finally {
       this.teammateRunning = false
+      if (this.gone || !rooms.get(this.room.id)) return
       rooms.setHelper(this.room.id, 'idle')
       // someone asked while it was busy: answer them now
       if (this.teammateAsk) void this.runTeammate()
@@ -307,7 +319,7 @@ export class RoomController {
   // ── slow loop ─────────────────────────────────────────────────────────────
 
   private async runSlowLoop() {
-    if (this.slowRunning || this.scripted) return
+    if (this.slowRunning || this.scripted || this.gone) return
     const room = rooms.require(this.room.id)
     const finals = room.segments.filter(s => s.final)
     const newest = finals.length - 1
@@ -383,7 +395,8 @@ export class RoomController {
       this.mastra.getLogger()?.error('slow loop failed', { err })
     } finally {
       this.slowRunning = false
-      if (rooms.require(this.room.id).status !== 'ended') rooms.setStatus(this.room.id, 'listening')
+      const now = rooms.get(this.room.id)
+      if (now && now.status !== 'ended') rooms.setStatus(this.room.id, 'listening')
     }
   }
 }
@@ -412,3 +425,9 @@ export async function openRoom(mastra: Mastra, body: CreateRoomBody) {
 }
 
 export const getController = (roomId: string) => controllers.get(roomId)
+
+/** Forget a deleted meeting's controller so nothing runs against it again. */
+export function closeRoom(roomId: string) {
+  controllers.get(roomId)?.dispose()
+  controllers.delete(roomId)
+}

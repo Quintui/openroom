@@ -2,7 +2,7 @@ import { registerApiRoute } from '@mastra/core/server'
 import { AskBody, CreateRoomBody, type RoomEvent } from '@openroom/shared'
 import { RecallMeeting, recallToken } from '../meeting/recall.ts'
 import { closeCanvas } from '../canvas/server.ts'
-import { getController, openRoom } from '../room/controller.ts'
+import { closeRoom, getController, openRoom } from '../room/controller.ts'
 import { rooms } from '../room/store.ts'
 
 /**
@@ -48,6 +48,7 @@ export const routes = [
       const room = rooms.get(id)
       if (!room) return c.json({ error: 'not found' }, 404)
       if (room.status !== 'ended') return c.json({ error: 'The meeting is still running' }, 409)
+      closeRoom(id)
       rooms.delete(id)
       closeCanvas(id)
       return c.json({ ok: true })
