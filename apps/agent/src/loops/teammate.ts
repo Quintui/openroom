@@ -4,8 +4,8 @@ import type { Suggestion } from '@openroom/shared'
 import { env } from '../env.ts'
 import type { TeammateRequestContext } from '../mastra/agents/teammate.ts'
 import { rooms } from '../room/store.ts'
-import { anthropicOptions, modelId, timedCall } from './model.ts'
-import { liveNotes, noteText, quoted, selectionBlock, transcriptBlocks } from './transcript.ts'
+import { anthropicOptions, modelId, timedCall, waited } from './model.ts'
+import { liveNotes, newestFirstFit, noteText, quoted, selectionBlock, text, transcriptParts } from './transcript.ts'
 import type { Ask } from './types.ts'
 
 /**
@@ -14,15 +14,21 @@ import type { Ask } from './types.ts'
  * risk, a looked-up fact, or an answer to someone who asked.
  *
  *   trigger  every ~40 s while people talk (at most one unprompted message a
- *            minute), soon after an open question, and right away for an ask
- *   prompt   transcript blocks (cached), open questions, decisions, what it
- *            already said, the request and what they selected
+ *            minute), soon after an open question, and right away when
+ *            someone asks Claude a question (out loud or typed)
+ *   prompt   whole transcript blocks (cached), then open questions,
+ *            decisions, what it already said, the newest lines, the request
+ *            and what they selected
  *   call     Opus with web search and the `suggest` tool, 90 s deadline
  *   apply    `suggest` posts to the panel; an answer to a spoken question also
  *            goes in the call's chat, since the person may not be looking at the board
  */
 
-const WINDOW = 60 // segments of context (at least)
+/** the last 200–300 lines, sliding 100 at a time (each slide rewrites the cache once) */
+const WINDOW = { keep: 200, step: 100 }
+/** what it already said: the newest messages that fit, so a long meeting can't grow the prompt without end */
+const SAID_CHARS = 4_000
+const LIST_CHARS = 4_000
 
 export async function runTeammate(
   mastra: Mastra,
@@ -33,30 +39,36 @@ export async function runTeammate(
   const room = rooms.get(roomId)
   if (!room) return []
 
-  // ── prompt ──
+  // ── prompt: stable first, changing last (transcript.ts) ──
   const notes = liveNotes(room.notes)
   const open = notes.filter(n => n.kind === 'question' && !n.answer).map(n => `- ${noteText(n)}`)
   const decided = notes.filter(n => n.kind === 'decision').map(n => `- ${noteText(n)}`)
   const said = room.suggestions.map(s => `- (${s.kind}${s.askedBy ? `, to ${s.askedBy}` : ''}) ${s.title}: ${s.text}`)
+  const list = (lines: string[], what: string, none: string) => newestFirstFit(lines, LIST_CHARS, what).join('\n') || none
+  const { whole, latest } = transcriptParts(room.segments.filter(s => s.final), WINDOW)
   const content = [
-    ...transcriptBlocks(room.segments.filter(s => s.final), WINDOW),
-    {
-      type: 'text' as const,
-      text: [
-        `Open questions on the board:\n${open.join('\n') || '(none)'}`,
-        `Decisions so far:\n${decided.join('\n') || '(none)'}`,
-        `What you already said in this call:\n${said.join('\n') || '(nothing yet)'}`,
+    ...whole,
+    text(
+      [
+        `Open questions on the board:\n${list(open, 'questions', '(none)')}`,
+        `Decisions so far:\n${list(decided, 'decisions', '(none)')}`,
+        `What you already said in this call:\n${newestFirstFit(said, SAID_CHARS, 'messages').join('\n') || '(nothing yet)'}`,
+      ].join('\n\n'),
+    ),
+    ...latest,
+    text(
+      [
         `Today: ${new Date().toISOString().slice(0, 10)}`,
         ask
           ? [
-              `${ask.from} asked you directly${ask.spoken ? ' (out loud, in the call)' : ' (typed on the board)'}: ${quoted(ask.from, ask.text)}`,
+              `${ask.from} asked you${ask.spoken ? ' out loud, in the call' : ' (typed on the board)'}: ${quoted(ask.from, ask.text)}`,
               selectionBlock(ask.selection),
             ]
               .filter(Boolean)
               .join('\n')
           : 'Is there something worth saying right now?',
       ].join('\n\n'),
-    },
+    ),
   ]
 
   // ── call ──
@@ -91,7 +103,7 @@ export async function runTeammate(
         if (chunk.type === 'abort') throw new Error('teammate run aborted (timed out)')
       }
       return { result: undefined, usage: await stream.totalUsage, tools }
-    })
+    }, { ask: ask?.id, waitedMs: waited(ask?.createdAt), lines: room.segments.length })
   } finally {
     rooms.setHelper(roomId, 'idle')
   }

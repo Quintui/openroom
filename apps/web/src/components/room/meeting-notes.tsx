@@ -1,7 +1,7 @@
-import { ownerDue, type Note, type Room } from '@openroom/shared'
-import { ArrowUpRight, CircleCheck, CircleHelp, ListTodo } from 'lucide-react'
+import { ownerDue, type Note, type Room, type SummaryAction } from '@openroom/shared'
+import { ArrowUpRight, CircleCheck, CircleHelp, ListTodo, Loader2 } from 'lucide-react'
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty'
-import { clock, noteText } from '@/lib/format'
+import { clock, noteText, readySummary } from '@/lib/format'
 import { useFocus } from './focus'
 
 /** Decisions, action items and open questions, in that order. */
@@ -13,11 +13,57 @@ export function outcomes(notes: Note[]) {
   ]
 }
 
-/** The Notes tab: the agenda with a line per topic, then the outcomes. `notes` skips deleted stickies. */
+/** One line in an outcomes list, whether it came from the end-of-meeting notes or a live sticky. */
+type Row = { key: string; text: string; who?: string; atMs?: number; reveal: () => void }
+
+/**
+ * The Notes tab: the agenda with a line per topic, then the outcomes. Once the
+ * meeting has ended and Claude has written the notes (room.summary), they
+ * replace the live stickies: a summary paragraph and deduped outcomes, each
+ * pointing at where it was said. Until then (or if writing them failed) it
+ * shows the live notes. `notes` skips deleted stickies.
+ */
 export function MeetingNotes({ room, notes }: { room: Room; notes: Note[] }) {
-  const { revealOnBoard } = useFocus()
-  const groups = outcomes(notes)
+  const { revealOnBoard, revealSegment } = useFocus()
+  const summary = readySummary(room)
+  const writing = room.summary?.status === 'writing'
   const topics = room.board.topics
+  const startOf = new Map(room.segments.map(s => [s.id, s.startMs]))
+
+  /** Show an item where it came from: its stickies on the board, else the line in the transcript. */
+  const revealSource = (segmentIds: string[], kind: Note['kind']) => () => {
+    const from = notes.filter(n => segmentIds.includes(n.segmentId))
+    const stickies = from.some(n => n.kind === kind) ? from.filter(n => n.kind === kind) : from
+    if (stickies.length) revealOnBoard({ refs: stickies.map(n => n.id) })
+    else if (segmentIds[0]) revealSegment(segmentIds[0], { open: true })
+  }
+  const fromSummary = (items: { text: string; segmentIds: string[] }[], kind: Note['kind']): Row[] =>
+    items.map((item, i) => ({
+      key: `${kind}-${i}`,
+      text: item.text,
+      who: kind === 'action' ? ownerDue((item as SummaryAction).owner, (item as SummaryAction).due) : undefined,
+      atMs: item.segmentIds[0] === undefined ? undefined : startOf.get(item.segmentIds[0]),
+      reveal: revealSource(item.segmentIds, kind),
+    }))
+
+  const groups = summary
+    ? [
+        { label: 'Decisions', rows: fromSummary(summary.decisions, 'decision') },
+        { label: 'Action items', rows: fromSummary(summary.actions, 'action') },
+        { label: 'Open questions', rows: fromSummary(summary.openQuestions, 'question') },
+      ]
+    : outcomes(notes).map(({ label, items }) => ({
+        label,
+        rows: items.map(
+          (n): Row => ({
+            key: n.id,
+            text: noteText(n),
+            who: ownerDue(n.owner, n.due),
+            reveal: () => revealOnBoard({ refs: [n.id] }),
+          }),
+        ),
+      }))
+
   return (
     <article className="mx-auto max-w-3xl px-6 py-10 wrap-anywhere sm:px-12 sm:py-14">
       <h1 className="font-serif text-4xl tracking-tight">{room.title}</h1>
@@ -25,9 +71,21 @@ export function MeetingNotes({ room, notes }: { room: Room; notes: Note[] }) {
         {new Date(room.createdAt).toLocaleDateString(undefined, { dateStyle: 'long' })}
         {room.participants.length > 0 && ` · ${room.participants.join(', ')}`}
       </p>
-      {topics.length > 0 && (
+      {writing && (
+        <p className="mt-6 flex items-center gap-2 text-sm text-muted-foreground" role="status">
+          <Loader2 className="size-4 animate-spin text-primary" />
+          Writing the summary…
+        </p>
+      )}
+      {summary?.summary && (
         <section className="mt-9">
           <h2 className="mb-4 font-serif text-2xl">Summary</h2>
+          <p className="text-base leading-7">{summary.summary}</p>
+        </section>
+      )}
+      {topics.length > 0 && (
+        <section className={summary ? 'mt-8 border-t pt-6' : 'mt-9'}>
+          <h2 className="mb-4 font-serif text-2xl">{summary ? 'Agenda' : 'Summary'}</h2>
           <ol className="flex flex-col gap-4">
             {topics.map(topic => (
               <li key={topic.id} className="flex items-baseline gap-4">
@@ -41,7 +99,7 @@ export function MeetingNotes({ room, notes }: { room: Room; notes: Note[] }) {
           </ol>
         </section>
       )}
-      {!topics.length && !groups.some(g => g.items.length > 0) && (
+      {!summary && !topics.length && !groups.some(g => g.rows.length > 0) && !writing && (
         <Empty>
           <EmptyHeader>
             <EmptyTitle>{room.status === 'ended' ? 'No meeting notes' : 'Listening for the first topic…'}</EmptyTitle>
@@ -49,24 +107,25 @@ export function MeetingNotes({ room, notes }: { room: Room; notes: Note[] }) {
           </EmptyHeader>
         </Empty>
       )}
-      {groups.map(({ label, items }) =>
-        !items.length ? null : (
+      {groups.map(({ label, rows }) =>
+        !rows.length ? null : (
           <section className="mt-8 border-t pt-6" key={label}>
             <h2 className="mb-3 font-serif text-2xl">{label}</h2>
             <ul>
-              {items.map(n => (
-                <li key={n.id}>
+              {rows.map(row => (
+                <li key={row.key}>
                   <button
                     className="flex w-full items-baseline gap-3 rounded-lg px-2 py-2 text-left text-base hover:bg-paper"
-                    onClick={() => revealOnBoard({ refs: [n.id] })}
+                    onClick={row.reveal}
                   >
                     <ArrowUpRight className="size-4 shrink-0 text-primary" />
-                    <span>
-                      {noteText(n)}
-                      {ownerDue(n.owner, n.due) && (
-                        <span className="text-muted-foreground"> · {ownerDue(n.owner, n.due)}</span>
-                      )}
+                    <span className="flex-1">
+                      {row.text}
+                      {row.who && <span className="text-muted-foreground"> · {row.who}</span>}
                     </span>
+                    {row.atMs !== undefined && (
+                      <span className="shrink-0 font-mono text-xs text-muted-foreground">{clock(row.atMs)}</span>
+                    )}
                   </button>
                 </li>
               ))}

@@ -463,10 +463,11 @@ function HelperLine({ state }: { state: HelperState }) {
   )
 }
 
-const QUICK_ASKS: ReadonlyArray<readonly [string, string, LucideIcon]> = [
-  ['Find gaps', 'What are we missing?', Search],
-  ['Sort notes', 'Sort the stickies', ListTodo],
-  ['Diagram', 'Draw this as a diagram', Workflow],
+/** label, what's sent, icon, and which agent takes it (the server sorts free text itself) */
+const QUICK_ASKS: ReadonlyArray<readonly [string, string, LucideIcon, 'board' | 'teammate']> = [
+  ['Find gaps', 'What are we missing?', Search, 'teammate'],
+  ['Sort notes', 'Sort the stickies', ListTodo, 'board'],
+  ['Diagram', 'Draw this as a diagram', Workflow, 'board'],
 ]
 
 type Sending = { state: 'idle' } | { state: 'sending' } | { state: 'sent' } | { state: 'error'; message: string; ask: string }
@@ -476,13 +477,13 @@ function AskBox({ roomId, name }: { roomId: string; name: string }) {
   const [sending, setSending] = useState<Sending>({ state: 'idle' })
   const sentTimer = useRef<ReturnType<typeof setTimeout>>(undefined)
 
-  async function send(value: string) {
+  async function send(value: string, to?: 'board' | 'teammate') {
     const ask = value.trim()
     if (!ask || sending.state === 'sending') return
     setSending({ state: 'sending' })
     clearTimeout(sentTimer.current)
     try {
-      await askClaude(roomId, { text: ask, from: name })
+      await askClaude(roomId, { text: ask, from: name, to })
       // a quick ask leaves whatever you were typing alone
       setText(current => (current.trim() === ask ? '' : current))
       setSending({ state: 'sent' })
@@ -502,7 +503,7 @@ function AskBox({ roomId, name }: { roomId: string; name: string }) {
       }}
     >
       <div className="flex flex-wrap gap-1.5">
-        {QUICK_ASKS.map(([label, prompt, Icon]) => (
+        {QUICK_ASKS.map(([label, prompt, Icon, to]) => (
           <Button
             key={prompt}
             type="button"
@@ -511,7 +512,7 @@ function AskBox({ roomId, name }: { roomId: string; name: string }) {
             title={prompt}
             aria-label={prompt}
             disabled={sending.state === 'sending'}
-            onClick={() => void send(prompt)}
+            onClick={() => void send(prompt, to)}
           >
             <Icon data-icon="inline-start" />
             {label}

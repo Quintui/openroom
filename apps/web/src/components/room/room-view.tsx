@@ -140,7 +140,7 @@ function Workspace({ room, online }: { room: Room; online: boolean }) {
                   Notes
                 </TabsTrigger>
               </TabsList>
-              <BoardSummary topics={room.board.topics} notes={notes} />
+              <BoardSummary topics={room.board.topics} current={room.board.currentTopicId} notes={notes} />
             </div>
             <div className="relative isolate min-h-0 flex-1">
               <TabsContent

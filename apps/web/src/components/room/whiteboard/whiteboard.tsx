@@ -1,6 +1,6 @@
 'use client'
 
-import { createContext, useContext, useEffect, useEffectEvent, useRef, useState } from 'react'
+import { createContext, useContext, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
 import {
   Box,
   createShapeId,
@@ -26,7 +26,7 @@ import { LIMITS } from '@openroom/shared'
 import { Button } from '@/components/ui/button'
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty'
 import { Input } from '@/components/ui/input'
-import { askClaude, signInAgain } from '@/lib/use-room'
+import { AGENT_URL, askClaude, signInAgain } from '@/lib/use-room'
 import { cn } from '@/lib/utils'
 import { useFocus, type BoardTarget } from '../focus'
 import { PAPER } from '../board-summary'
@@ -61,18 +61,32 @@ type Ctx = { roomId: string; askable: boolean; name: string; marker: ClaudeMarke
 const WhiteboardContext = createContext<Ctx | null>(null)
 const useWhiteboard = () => useContext(WhiteboardContext)!
 
-/** Images people drop on the board travel inside the document (fine for a meeting's worth). */
-const assets: TLAssetStore = {
-  upload: async (_asset, file) => ({
-    src: await new Promise<string>((resolve, reject) => {
-      const r = new FileReader()
-      r.onload = () => resolve(r.result as string)
-      r.onerror = reject
-      r.readAsDataURL(file)
-    }),
-  }),
+/** What the board takes as images: the agent checks the same (apps/agent/src/room/assets.ts). */
+// module constants: tldraw rebuilds the editor when these props change identity
+const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp']
+const NO_VIDEO: string[] = []
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024
+
+/**
+ * Images people drop on the board are uploaded to the agent and the document
+ * keeps only their URL, so a screenshot isn't copied into every save and every
+ * sync. Boards from before this keep their data URLs, which still render.
+ */
+const assetStore = (roomId: string): TLAssetStore => ({
+  upload: async (_asset, file, abortSignal) => {
+    const res = await fetch(`${AGENT_URL}/rooms/${roomId}/assets`, {
+      method: 'POST',
+      headers: { 'Content-Type': file.type || 'application/octet-stream' },
+      body: file,
+      signal: abortSignal,
+    })
+    if (res.status === 401) signInAgain()
+    if (!res.ok) throw new Error((await res.json().catch(() => null))?.error ?? `Upload failed (${res.status})`)
+    const { file: name } = (await res.json()) as { file: string }
+    return { src: `${AGENT_URL}/rooms/${roomId}/assets/${name}` }
+  },
   resolve: asset => asset.props.src,
-}
+})
 
 type WhiteboardProps = {
   roomId: string
@@ -89,6 +103,7 @@ export default function Whiteboard({ roomId, ended, askable, name, onAsk, onStat
   const [editor, setEditor] = useState<Editor | null>(null)
   const marker = useRef(new ClaudeMarker()).current
   const focus = useFocus()
+  const assets = useMemo(() => assetStore(roomId), [roomId])
   const store = useSync({ uri: `${syncUrl()}/connect/${roomId}`, assets })
   const empty = useValue('empty', () => !editor?.getCurrentPageShapes().length, [editor])
   const state: BoardState =
@@ -152,6 +167,10 @@ export default function Whiteboard({ roomId, ended, askable, name, onAsk, onStat
               licenseKey={process.env.NEXT_PUBLIC_TLDRAW_LICENSE_KEY}
               hideUi
               colorScheme="light"
+              maxAssetSize={MAX_IMAGE_BYTES}
+              maxImageDimension={4096}
+              acceptedImageMimeTypes={IMAGE_TYPES}
+              acceptedVideoMimeTypes={NO_VIDEO}
               components={components}
               onMount={ed => {
                 setupEditor(ed)

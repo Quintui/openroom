@@ -20,24 +20,68 @@ const op = <S extends z.ZodTypeAny>(o: Op<S>) => o
 
 const kebab = z.string().regex(/^[a-z0-9-]+$/, 'kebab-case id')
 
+/** Where the newest final segment starts: when the board agent names no segment, that's the sentence it is reacting to. */
+const lastFinalStart = (room: Room, nowMs: number) => room.segments.findLast(s => s.final)?.startMs ?? nowMs
+
 export const boardOps = {
   set_topic: op({
     description:
-      'Say what the meeting is discussing right now; it shows as "Now discussing" at the top of the board. A new title starts a new agenda item and a new column of stickies, so change the title only when the conversation has really moved on. Keep the title and refresh the gist as the discussion of the topic progresses.',
+      'Say what the meeting is discussing now; it shows as the current agenda item, and each agenda item gets its own column of stickies. Pass the id of an existing topic to update it: refresh its gist as the discussion moves, rename it if the title was off, or mark it current again when people come back to it. A new id starts a new agenda item, so start one only when the conversation has really moved on; a near-duplicate title splits the stickies over two columns.',
     input: z.object({
+      id: kebab.optional().describe('e.g. "release-timeline". Reuse an id from the board\'s topics to update that topic; a new id starts a new one'),
       title: z.string().describe('2–5 words, e.g. "Payments timeouts"'),
       gist: z.string().describe('One sentence, max ~20 words: where the conversation is on this topic right now'),
+      startSegmentId: z
+        .string()
+        .optional()
+        .describe('For a new topic: the transcript segment where it started, so stickies from that sentence on land under it'),
     }),
-    apply: (room, { title, gist }, nowMs) => {
-      const topics = room.board.topics
-      const current = topics.at(-1)
-      if (current && current.title.toLowerCase() === title.toLowerCase()) {
-        if (current.gist === gist) return null
-        current.gist = gist
-        return { text: `Updated the summary of “${title}”`, target: 'topic' }
+    apply: (room, { id, title, gist, startSegmentId }, nowMs) => {
+      const board = room.board
+      const topics = board.topics
+      const current = topics.find(t => t.id === board.currentTopicId) ?? topics.at(-1)
+      // the topic with that id; else the current one if the title matches (a made-up id for the
+      // same topic); without an id, any topic with that title; else it's a new one
+      const same = (t: { title: string }) => t.title.trim().toLowerCase() === title.trim().toLowerCase()
+      const existing =
+        (id && topics.find(t => t.id === id)) || (current && same(current) ? current : undefined) || (!id ? topics.find(same) : undefined)
+      if (existing) {
+        const renamed = existing.title !== title
+        const returned = existing !== current
+        if (!renamed && !returned && existing.gist === gist) return null
+        const before = existing.title
+        existing.title = title
+        existing.gist = gist
+        board.currentTopicId = existing.id
+        const text = returned ? `Back to “${title}”` : renamed ? `Renamed “${before}” to “${title}”` : `Updated the summary of “${title}”`
+        return { text, target: 'topic', refs: [existing.id] }
       }
-      topics.push({ id: `topic-${topics.length + 1}`, title, gist, startMs: nowMs })
-      return { text: topics.length === 1 ? `Started the agenda with “${title}”` : `Moved on to “${title}”`, target: 'topic' }
+      // a topic starts where it was first said, not when the board agent got to it, so the
+      // sticky from that very sentence goes in its column (canvas/plan.ts sorts by startMs)
+      const segment = startSegmentId ? room.segments.find(s => s.id === startSegmentId && s.final) : undefined
+      if (startSegmentId && !segment) {
+        throw new Error(`set_topic: ${startSegmentId} is not a transcript segment. Use a segment id from the transcript, or leave startSegmentId out.`)
+      }
+      const startMs = segment ? segment.startMs : lastFinalStart(room, nowMs)
+      let newId = id ?? `topic-${topics.length + 1}`
+      for (let n = topics.length + 2; topics.some(t => t.id === newId); n++) newId = `topic-${n}`
+      topics.push({ id: newId, title, gist, startMs, ...(segment ? { segmentId: segment.id } : {}) })
+      topics.sort((a, b) => a.startMs - b.startMs)
+      board.currentTopicId = newId
+      return { text: topics.length === 1 ? `Started the agenda with “${title}”` : `Moved on to “${title}”`, target: 'topic', refs: [newId] }
+    },
+  }),
+
+  remove_topic: op({
+    description: 'Take a topic off the agenda when it was wrong or a duplicate; its stickies move to the topic before it.',
+    input: z.object({ id: z.string().describe('id of an existing topic') }),
+    apply: (room, { id }) => {
+      const board = room.board
+      const topic = board.topics.find(t => t.id === id)
+      if (!topic) throw new Error(`remove_topic: no topic ${id} on the agenda. Use an id from the board's topics.`)
+      board.topics = board.topics.filter(t => t.id !== id)
+      if (board.currentTopicId === id) board.currentTopicId = board.topics.at(-1)?.id
+      return { text: `Took “${topic.title}” off the agenda`, target: 'topic' }
     },
   }),
 

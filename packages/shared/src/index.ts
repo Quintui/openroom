@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { normalizeMeetUrl } from './meet.ts'
+import { MeetingSummary, type SummaryEvent } from './summary.ts'
 
 /**
  * The contract between the agent server and the board.
@@ -75,11 +76,15 @@ export type Note = z.infer<typeof Note>
 // ── Board (the board agent) ────────────────────────────────────────────────────
 
 export const Topic = z.object({
-  id: z.string(),
+  /** stable, so the board agent can rename or update a topic instead of adding a new one (old saves get one at load) */
+  id: z.string().default(''),
   title: z.string(),
   /** one sentence: where the conversation is on this topic */
   gist: z.string(),
+  /** when the topic started: the start of the segment that opened it. Stickies said from here on go in its column. */
   startMs: z.number(),
+  /** the segment that opened it, when the board agent said which */
+  segmentId: z.string().optional(),
 })
 export type Topic = z.infer<typeof Topic>
 
@@ -154,7 +159,10 @@ export const Cluster = z.object({
 export type Cluster = z.infer<typeof Cluster>
 
 export const Board = z.object({
+  /** the agenda, in the order the topics started */
   topics: z.array(Topic),
+  /** the topic being discussed now (people can go back to an earlier one); absent = the last one */
+  currentTopicId: z.string().optional(),
   clusters: z.array(Cluster).default([]),
   diagram: Diagram,
   comparisons: z.array(Comparison),
@@ -238,7 +246,7 @@ export const Room = z.object({
   title: z.string(),
   meetingUrl: z.string().optional(),
   source: MeetingSourceKind,
-  /** live = Claude; scripted = a replayed agent run (mock meetings without an API key) */
+  /** live = Claude; scripted = a recorded agent run (a demo replay with agent: 'scripted', or without an API key) */
   agent: z.enum(['live', 'scripted']),
   /**
    * joining → listening ⇄ thinking / drawing → ended. `ended` is final: the
@@ -261,6 +269,8 @@ export const Room = z.object({
   activity: z.array(Activity),
   suggestions: z.array(Suggestion).default([]),
   helper: HelperState.default('idle'),
+  /** the notes Claude writes at the end of the meeting (summary.ts); absent until then */
+  summary: MeetingSummary.optional(),
   createdAt: z.number(),
 })
 export type Room = z.infer<typeof Room>
@@ -298,6 +308,7 @@ export type RoomEvent =
   | { type: 'participants'; participants: string[] }
   /** the meeting was deleted; the stream closes right after this */
   | { type: 'deleted' }
+  | SummaryEvent
 
 // ── HTTP API ────────────────────────────────────────────────────────────────
 
@@ -345,6 +356,12 @@ export const AskBody = z.object({
   from: z.string().trim().min(1).max(80).default('Board'),
   /** what the person selected on the whiteboard when they asked ("about this"), as its current text */
   selection: z.array(z.string().max(LIMITS.selectionItem)).max(LIMITS.selectionItems).optional(),
+  /**
+   * Who should take it: the board agent (draw, sort, add to the board) or the
+   * teammate (questions, opinions, look-ups). The quick-ask buttons know;
+   * free text leaves it out and the server decides.
+   */
+  to: z.enum(['board', 'teammate']).optional(),
 })
 export type AskBody = z.infer<typeof AskBody>
 
@@ -353,3 +370,4 @@ export type AskBody = z.infer<typeof AskBody>
 export * from './session.ts'
 export * from './meet.ts'
 export * from './format.ts'
+export * from './summary.ts'

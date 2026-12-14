@@ -46,12 +46,22 @@ export const noteText = (n: Note) => n.editedText ?? n.text
 /** "Ship the beta · Marcus · Friday": the same line on stickies, in Notes and in the export. */
 export const noteLine = (n: Note) => [noteText(n), ownerDue(n.owner, n.due)].filter(Boolean).join(' · ')
 
-/** The whole board as Markdown: paste it into Notion, Slack or an email after the call. */
+/** The notes Claude wrote at the end of the meeting, once they're ready. */
+export const readySummary = (room: Room) =>
+  room.summary?.status === 'ready' ? room.summary : undefined
+
+/**
+ * The whole board as Markdown: paste it into Notion, Slack or an email after
+ * the call. Decisions, action items and open questions come from the notes
+ * Claude wrote at the end when there are some, else from the live stickies.
+ */
 export function toMarkdown(room: Room) {
   const { board } = room
   const notes = liveNotes(room.notes)
+  const summary = readySummary(room)
   const by = (k: Note['kind']) => notes.filter(n => n.kind === k)
   const lines = [`# ${room.title}`, '']
+  if (summary?.summary) lines.push('## Summary', summary.summary, '')
   if (board.topics.length) {
     lines.push('## Agenda', ...board.topics.map(t => `- **${t.title}**: ${t.gist}`), '')
   }
@@ -63,17 +73,15 @@ export function toMarkdown(room: Room) {
   const clustered = new Set(board.clusters.flatMap(c => c.columns.flatMap(col => col.noteIds)))
   const loose = by('idea').filter(n => !clustered.has(n.id))
   if (loose.length) lines.push('## Ideas', ...loose.map(n => `- ${noteText(n)}`), '')
-  if (by('decision').length) lines.push('## Decisions', ...by('decision').map(n => `- ${noteText(n)}`), '')
-  if (by('action').length) {
-    const who = (n: Note) => ownerDue(n.owner, n.due)
-    lines.push('## Action items', ...by('action').map(n => `- [ ] ${noteText(n)}${who(n) ? ` (${who(n)})` : ''}`), '')
-  }
-  if (by('question').length) {
-    lines.push(
-      '## Questions',
-      ...by('question').map(n => `- ${noteText(n)}${n.answer ? ` → ${n.answer.text}` : ' (open)'}`),
-      '',
-    )
+  if (summary) {
+    const who = (a: { owner?: string; due?: string }) => ownerDue(a.owner, a.due)
+    if (summary.decisions.length) lines.push('## Decisions', ...summary.decisions.map(d => `- ${d.text}`), '')
+    if (summary.actions.length) {
+      lines.push('## Action items', ...summary.actions.map(a => `- [ ] ${a.text}${who(a) ? ` (${who(a)})` : ''}`), '')
+    }
+    if (summary.openQuestions.length) lines.push('## Open questions', ...summary.openQuestions.map(q => `- ${q.text}`), '')
+  } else {
+    lines.push(...liveOutcomes(by))
   }
   for (const c of board.comparisons) {
     lines.push(`## ${c.title}`, '', `| | ${c.options.map(o => (o.chosen ? `**${o.label}** ✓` : o.label)).join(' | ')} |`)
@@ -86,4 +94,22 @@ export function toMarkdown(room: Room) {
   }
   if (by('number').length) lines.push('## Key numbers', ...by('number').map(n => `- **${n.value}** ${noteText(n)}`), '')
   return lines.join('\n')
+}
+
+/** Decisions, action items and questions from the live stickies (before the end-of-meeting notes exist). */
+function liveOutcomes(by: (k: Note['kind']) => Note[]) {
+  const lines: string[] = []
+  if (by('decision').length) lines.push('## Decisions', ...by('decision').map(n => `- ${noteText(n)}`), '')
+  if (by('action').length) {
+    const who = (n: Note) => ownerDue(n.owner, n.due)
+    lines.push('## Action items', ...by('action').map(n => `- [ ] ${noteText(n)}${who(n) ? ` (${who(n)})` : ''}`), '')
+  }
+  if (by('question').length) {
+    lines.push(
+      '## Questions',
+      ...by('question').map(n => `- ${noteText(n)}${n.answer ? ` → ${n.answer.text}` : ' (open)'}`),
+      '',
+    )
+  }
+  return lines
 }

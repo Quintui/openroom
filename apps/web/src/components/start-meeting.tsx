@@ -46,6 +46,8 @@ function LaunchControls() {
   const [url, setUrl] = useState('')
   const [busy, setBusy] = useState<Mode | null>(null)
   const [error, setError] = useState('')
+  // a demo replays a recorded meeting; Claude either runs live on it or replays a recorded run (same board every take)
+  const [recorded, setRecorded] = useState(false)
 
   async function start(mode: Mode) {
     if (busy) return
@@ -61,7 +63,12 @@ function LaunchControls() {
       const room = await createRoom(
         mode === 'meet'
           ? { source: 'recall', meetingUrl: meetingUrl ?? undefined, title: 'Team meeting' }
-          : { source: 'mock', title: 'Mobile checkout launch', speed: mode === 'fast' ? 3 : 1 },
+          : {
+              source: 'mock',
+              title: 'Mobile checkout launch',
+              speed: mode === 'fast' ? 3 : 1,
+              agent: recorded ? 'scripted' : 'live',
+            },
       )
       router.push(room.url)
     } catch (err) {
@@ -118,6 +125,30 @@ function LaunchControls() {
           <Button type="button" variant="ghost" disabled={!!busy} onClick={() => void start('fast')}>
             {busy === 'fast' ? <Loader2 className="animate-spin" /> : <FastForward data-icon="inline-start" />} 3× speed
           </Button>
+          <span className="h-4 border-l" />
+          <div role="group" aria-label="Claude in the demo" className="flex items-center gap-1 pl-2 text-sm text-muted-foreground">
+            Claude
+            <Button
+              type="button"
+              size="sm"
+              variant={recorded ? 'ghost' : 'secondary'}
+              aria-pressed={!recorded}
+              title="Claude takes notes, draws and answers for real: a little different every run"
+              onClick={() => setRecorded(false)}
+            >
+              Live
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant={recorded ? 'secondary' : 'ghost'}
+              aria-pressed={recorded}
+              title="A recorded Claude run: the same board every take, no model calls"
+              onClick={() => setRecorded(true)}
+            >
+              Recorded
+            </Button>
+          </div>
         </div>
       </FieldGroup>
     </form>

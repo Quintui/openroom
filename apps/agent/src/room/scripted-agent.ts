@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import { z } from 'zod'
-import { NoteKind, type TranscriptSegment } from '@openroom/shared'
+import { NoteKind, SuggestionKind, type TranscriptSegment } from '@openroom/shared'
+import { findQuote } from '../loops/highlighter.ts'
 import { scriptFile } from '../meeting/mock.ts'
 import { StartError } from '../meeting/types.ts'
 import { boardOps, type BoardOpName } from './board-ops.ts'
@@ -10,7 +11,9 @@ import { rooms } from './store.ts'
  * A recorded agent run for a mock meeting (scripts/<name>.agent.json). It goes
  * through the same store calls as the live loops, with the same status changes,
  * so the board builds up exactly like a live run, and identically every take.
- * Used when there's no ANTHROPIC_API_KEY, or when a room asks for agent: 'scripted'.
+ * Used when a room asks for agent: 'scripted' ("Recorded Claude" on the home
+ * page), or when there's no ANTHROPIC_API_KEY. All three agents are in it:
+ * the highlighter's notes, the board agent's ops, the teammate's messages.
  */
 
 const ScriptNote = z.object({
@@ -22,11 +25,19 @@ const ScriptNote = z.object({
   due: z.string().optional(),
   value: z.string().optional(),
 })
+const ScriptSuggestion = z.object({
+  kind: SuggestionKind,
+  title: z.string(),
+  text: z.string(),
+  segmentIds: z.array(z.string()).default([]),
+})
 const OpName = z.enum(Object.keys(boardOps) as [BoardOpName, ...BoardOpName[]])
 const Step = z.object({
   at: z.string(),
   notes: z.array(ScriptNote).optional(),
   ops: z.array(z.tuple([OpName, z.record(z.string(), z.unknown())])).optional(),
+  /** what the teammate says in the panel (no sources: a recording can't show a search it didn't run) */
+  suggestions: z.array(ScriptSuggestion).optional(),
 })
 type Step = z.infer<typeof Step>
 const AgentScript = z.object({ steps: z.array(Step) })
@@ -80,7 +91,7 @@ export class ScriptedAgent {
       await this.wait(700)
       for (const { ref, ...note } of step.notes) {
         if (!rooms.get(this.roomId)) return
-        const quote = segment.text.includes(note.quote) ? note.quote : segment.text
+        const quote = findQuote(segment.text, note.quote)
         const saved = rooms.addNote(this.roomId, { ...note, quote, segmentId: segment.id })
         if (ref) this.refs.set(ref, saved.id)
         await this.wait(250)
@@ -97,6 +108,17 @@ export class ScriptedAgent {
         await this.wait(name === 'set_topic' || name === 'set_comparison' || name === 'group_notes' ? 900 : 320)
       }
       rooms.doneWorking(this.roomId)
+    }
+    // the teammate: think a moment, then post in the panel
+    if (step.suggestions?.length) {
+      rooms.setHelper(this.roomId, 'thinking')
+      await this.wait(2200)
+      for (const suggestion of step.suggestions) {
+        if (!rooms.get(this.roomId)) return
+        rooms.addSuggestion(this.roomId, { ...suggestion, sources: [] })
+        await this.wait(400)
+      }
+      rooms.setHelper(this.roomId, 'idle')
     }
   }
 

@@ -6,6 +6,7 @@ import {
   type Activity,
   type AgentStatus,
   type HelperState,
+  type MeetingSummary,
   type Note,
   type Room,
   type RoomEvent,
@@ -56,6 +57,10 @@ class RoomStore {
     const live: Room[] = []
     for (const room of persist.loadAll('rooms', RoomSchema)) {
       room.helper = 'idle'
+      // meetings saved before topics had ids: give them one, so set_topic can update them
+      room.board.topics.forEach((t, i) => (t.id ||= `topic-${i + 1}`))
+      // a summary that was still being written when the server stopped never will be
+      if (room.summary?.status === 'writing') room.summary = undefined
       this.rooms.set(room.id, room)
       if (room.status !== 'ended') live.push(room)
     }
@@ -79,8 +84,9 @@ class RoomStore {
           participants: r.participants,
           topics: r.board.topics.map(t => t.title),
           notes: notes.length,
-          decisions: notes.filter(n => n.kind === 'decision').length,
-          actions: notes.filter(n => n.kind === 'action').length,
+          // the end-of-meeting notes, once written, are the deduped count
+          decisions: r.summary?.status === 'ready' ? r.summary.decisions.length : notes.filter(n => n.kind === 'decision').length,
+          actions: r.summary?.status === 'ready' ? r.summary.actions.length : notes.filter(n => n.kind === 'action').length,
         }
       })
   }
@@ -235,6 +241,14 @@ class RoomStore {
   doneWorking(roomId: string) {
     const status = this.rooms.get(roomId)?.status
     if (status === 'thinking' || status === 'drawing') this.setStatus(roomId, 'listening')
+  }
+
+  /** The end-of-meeting notes (loops/notes.ts): writing, ready, or undefined to fall back to the live notes. */
+  setSummary(roomId: string, summary: MeetingSummary | undefined) {
+    const room = this.rooms.get(roomId)
+    if (!room || (!room.summary && !summary)) return
+    room.summary = summary
+    this.emit(roomId, { type: 'summary', summary })
   }
 
   /** Shown in the header in any status; undefined clears it. */

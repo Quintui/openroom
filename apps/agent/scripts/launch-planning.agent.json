@@ -1,5 +1,6 @@
 {
-  "about": "A recorded agent run for launch-planning.json. Mock meetings use it when there is no ANTHROPIC_API_KEY (or with agent: 'scripted'), so the board builds up the same way every take. Each step fires when segment `at` is final: `notes` like the fast loop, `ops` like the slow loop's tool calls. A note's `ref` lets a later op point at it (\"ref:<name>\").",
+  "about": "A recorded agent run for launch-planning.json, as if the meeting were on Tuesday 2026-11-24 (meetingDate; \"Thursday\" is Nov 26). A demo replay uses it with agent: 'scripted' (\"Recorded Claude\" on the home page), or when there is no ANTHROPIC_API_KEY, so the board builds up the same way every take. Each step fires when segment `at` is final: `notes` like the highlighter, `ops` like the board agent's tool calls, `suggestions` like the teammate's messages. A note's `ref` lets a later op point at it (\"ref:<name>\").",
+  "meetingDate": "2026-11-24",
   "steps": [
     {
       "at": "seg-0",
@@ -15,6 +16,8 @@
         [
           "set_topic",
           {
+            "id": "launch-plan",
+            "startSegmentId": "seg-0",
             "title": "Mobile checkout launch",
             "gist": "Planning the launch of the new mobile checkout, about three weeks out."
           }
@@ -38,6 +41,8 @@
         [
           "set_topic",
           {
+            "id": "payments-timeouts",
+            "startSegmentId": "seg-1",
             "title": "Payments timeouts",
             "gist": "Stripe is slow at peak and the payments service blocks the user while it waits."
           }
@@ -126,6 +131,8 @@
         [
           "set_topic",
           {
+            "id": "retries-or-queue",
+            "startSegmentId": "seg-4",
             "title": "Retries or a queue",
             "gist": "Two ways to stop the timeouts: retry in the app, or queue payments behind the API."
           }
@@ -336,6 +343,7 @@
         [
           "set_topic",
           {
+            "id": "retries-or-queue",
             "title": "Retries or a queue",
             "gist": "Decided: a queue in front of payments, with a Stripe webhook to confirm."
           }
@@ -356,6 +364,8 @@
         [
           "set_topic",
           {
+            "id": "release-timeline",
+            "startSegmentId": "seg-11",
             "title": "Release timeline",
             "gist": "App Store review takes a week, so the launch can't be before the 15th."
           }
@@ -395,6 +405,17 @@
             "segmentId": "seg-12"
           }
         ]
+      ],
+      "suggestions": [
+        {
+          "kind": "risk",
+          "title": "A rejection would eat the whole buffer",
+          "text": "Submitting on Dec 8 for a Dec 15 launch leaves room for one review round. If Apple rejects the build, the fix and resubmit land on launch week. Submitting a few days earlier keeps the 15th safe.",
+          "segmentIds": [
+            "seg-11",
+            "seg-12"
+          ]
+        }
       ]
     },
     {
@@ -423,6 +444,8 @@
         [
           "set_topic",
           {
+            "id": "old-web-checkout",
+            "startSegmentId": "seg-15",
             "title": "Old web checkout",
             "gist": "Whether to keep the old web checkout running next to the new one."
           }
@@ -601,6 +624,8 @@
         [
           "set_topic",
           {
+            "id": "launch-risks",
+            "startSegmentId": "seg-20",
             "title": "Launch-day risks",
             "gist": "Quick brainstorm of what could go wrong on launch day."
           }
@@ -637,6 +662,16 @@
           "kind": "idea",
           "text": "Webhook fires twice, order paid twice",
           "quote": "The webhook could fire twice"
+        }
+      ],
+      "suggestions": [
+        {
+          "kind": "idea",
+          "title": "Make the webhook handler idempotent",
+          "text": "Stripe can deliver the same event more than once, so store each event id with a unique index and skip ones already handled. That makes a double fire harmless instead of a double \"paid\".",
+          "segmentIds": [
+            "seg-23"
+          ]
         }
       ]
     },
@@ -697,6 +732,7 @@
         [
           "set_topic",
           {
+            "id": "launch-risks",
             "title": "Launch-day risks",
             "gist": "Five risks, sorted: briefing support is quick, a Stripe outage is the hardest to handle."
           }
@@ -719,14 +755,16 @@
           {
             "id": "sync",
             "date": "Thursday",
-            "order": 20261127,
+            "order": 20261126,
             "text": "Next sync",
-            "segmentId": "seg-20"
+            "segmentId": "seg-27"
           }
         ],
         [
           "set_topic",
           {
+            "id": "wrap-up",
+            "startSegmentId": "seg-27",
             "title": "Wrap-up",
             "gist": "Queue approved, build goes to review Dec 8, old web checkout stays until January."
           }

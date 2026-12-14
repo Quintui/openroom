@@ -53,6 +53,10 @@ const Env = z.object({
   OPENROOM_BOARD_MS: ms(25_000, 2_000, 600_000),
   OPENROOM_TEAMMATE_MS: ms(40_000, 5_000, 600_000),
   OPENROOM_TEAMMATE: z.preprocess(blank, z.enum(['on', 'off']).default('on')),
+
+  // the notes writer: one call at the end of the meeting (loops/notes.ts)
+  OPENROOM_NOTES_WRITER_MODEL: z.preprocess(blank, z.string().default('anthropic/claude-opus-5-5')),
+  OPENROOM_NOTES_WRITER_EFFORT: z.preprocess(blank, z.enum(['low', 'medium', 'high', 'xhigh', 'max']).default('low')),
 })
 export type Env = z.infer<typeof Env>
 

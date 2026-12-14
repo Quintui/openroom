@@ -122,6 +122,9 @@ export function RoomHeader({ room, reconnecting, panelOpen, togglePanel, rename 
   )
 }
 
+/** A demo replay says whether Claude is live or a recording, so nobody mistakes one for the other. */
+const replayLabel = (room: Room) => (room.agent === 'scripted' ? 'Replay · recorded Claude' : 'Replay · live Claude')
+
 function MeetingStatus({ room }: { room: Room }) {
   const ended = room.status === 'ended'
   const joining = room.status === 'joining'
@@ -139,14 +142,18 @@ function MeetingStatus({ room }: { room: Room }) {
           {clock(meetingNow(room.segments))}
         </span>
       )}
-      {room.agent === 'scripted' && (
+      {room.source === 'mock' && (
         <Tooltip>
           <TooltipTrigger asChild>
             <Badge variant="secondary" className="hidden sm:inline-flex">
-              Replay
+              {replayLabel(room)}
             </Badge>
           </TooltipTrigger>
-          <TooltipContent>Recorded meeting with scripted Claude responses</TooltipContent>
+          <TooltipContent>
+            {room.agent === 'scripted'
+              ? 'A recorded meeting and a recorded Claude run: the same every time'
+              : 'A recorded meeting with Claude running live: its notes, board and answers differ each run'}
+          </TooltipContent>
         </Tooltip>
       )}
       <span
@@ -189,7 +196,7 @@ function MeetingMenu({ room, copyNotes, rename }: { room: Room; copyNotes: () =>
           <DropdownMenuGroup>
             <DropdownMenuLabel>Meeting notes</DropdownMenuLabel>
             <div className="px-2 pb-2 text-sm text-muted-foreground md:hidden">
-              {room.agent === 'scripted' && 'Replay · '}
+              {room.source === 'mock' && `${replayLabel(room)} · `}
               {room.notice || STATUS[room.status].label}
               <p className="wrap-anywhere">{room.participants.join(', ')}</p>
             </div>

@@ -7,6 +7,7 @@ import { env } from '../env.ts'
 import { errorText, log } from '../log.ts'
 import { RecallMeeting, recallTokenOk } from '../meeting/recall.ts'
 import { StartError } from '../meeting/types.ts'
+import { deleteAssets, MAX_ASSET_BYTES, readAsset, readCapped, saveAsset } from '../room/assets.ts'
 import { closeRoom, getController, openRoom } from '../room/controller.ts'
 import { rooms } from '../room/store.ts'
 import { storageWritable } from './boot.ts'
@@ -25,6 +26,8 @@ import { storageWritable } from './boot.ts'
  *   GET  /rooms/:id/events    live updates (Server-Sent Events)
  *   POST /rooms/:id/ask       "Ask Claude" box on the board
  *   POST /rooms/:id/end       end the meeting now
+ *   POST /rooms/:id/assets    an image dropped on the board (raw body, ≤ 5 MB, png/jpeg/gif/webp) → { file }
+ *   GET  /rooms/:id/assets/:file   that image
  *   POST /recall/:id          Recall's transcript webhook (via the web app's /hooks/recall/:id; HMAC token, no agent token)
  */
 
@@ -98,6 +101,7 @@ export const routes = [
       closeRoom(id)
       rooms.delete(id) // open boards get a `deleted` event and their stream closes
       closeCanvas(id) // and their whiteboard socket closes with NOT_FOUND
+      void deleteAssets(id).catch(err => log(id, 'room', { event: 'could not delete images', error: errorText(err) }))
       log(id, 'room', { event: 'deleted' })
       return c.json({ ok: true })
     },
@@ -176,7 +180,7 @@ export const routes = [
       if (room.status === 'ended' || !controller) return c.json({ error: 'Meeting has ended' }, 409)
       const body = await parseBody(c.req, AskBody)
       if (!body.ok) return c.json({ error: body.error, issues: body.issues }, 400)
-      const result = controller.ask(body.data.text, body.data.from, body.data.selection)
+      const result = controller.ask(body.data.text, body.data.from, body.data.selection, body.data.to)
       if (result === 'ended') return c.json({ error: 'Meeting has ended' }, 409)
       if (result === 'replay') return c.json({ error: 'Replays can’t take questions' }, 409)
       if (result === 'busy') return c.json({ error: 'Claude has too many questions waiting. Try again in a moment.' }, 429)
@@ -201,6 +205,45 @@ export const routes = [
       }
       log(id, 'room', { event: 'end requested' })
       return c.json(rooms.get(id) ?? room)
+    },
+  }),
+
+  registerApiRoute('/rooms/:id/assets', {
+    method: 'POST',
+    handler: async c => {
+      const id = c.req.param('id')
+      if (!rooms.get(id)) return c.json({ error: 'not found' }, 404)
+      const declared = Number(c.req.header('content-length') ?? 0)
+      if (declared > MAX_ASSET_BYTES) return c.json({ error: 'Images can be at most 5 MB' }, 413)
+      const body = await readCapped(c.req.raw.body, MAX_ASSET_BYTES)
+      if (!body.ok) return c.json({ error: 'Images can be at most 5 MB' }, 413)
+      try {
+        const saved = await saveAsset(id, body.bytes)
+        if ('error' in saved) return c.json({ error: saved.error }, saved.status)
+        log(id, 'canvas', { event: 'image uploaded', bytes: body.bytes.byteLength })
+        return c.json({ file: saved.file }, 201)
+      } catch (err) {
+        log(id, 'canvas', { event: 'image upload failed', error: errorText(err) })
+        return c.json({ error: 'Couldn’t save the image. Try again.' }, 500)
+      }
+    },
+  }),
+
+  registerApiRoute('/rooms/:id/assets/:file', {
+    method: 'GET',
+    handler: async c => {
+      const asset = await readAsset(c.req.param('id'), c.req.param('file'))
+      if (!asset) return c.json({ error: 'not found' }, 404)
+      return new Response(new Uint8Array(asset.bytes), {
+        headers: {
+          'Content-Type': asset.type,
+          'Content-Length': String(asset.bytes.byteLength),
+          // the name is random and never reused: the bytes behind it never change
+          'Cache-Control': 'private, max-age=31536000, immutable',
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Security-Policy': "default-src 'none'; sandbox",
+        },
+      })
     },
   }),
 

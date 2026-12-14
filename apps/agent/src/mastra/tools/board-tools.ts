@@ -24,6 +24,7 @@ const toTool = <N extends BoardOpName>(name: N) =>
 
 export const boardTools = {
   set_topic: toTool('set_topic'),
+  remove_topic: toTool('remove_topic'),
   group_notes: toTool('group_notes'),
   remove_cluster: toTool('remove_cluster'),
   upsert_node: toTool('upsert_node'),

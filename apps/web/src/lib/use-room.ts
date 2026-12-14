@@ -38,6 +38,8 @@ function reduce(room: Room | null, event: RoomEvent): Room | null {
       return { ...room, notice: event.notice }
     case 'participants':
       return { ...room, participants: event.participants }
+    case 'summary':
+      return { ...room, summary: event.summary }
   }
 }
 
@@ -138,7 +140,7 @@ async function post(path: string, body?: unknown) {
   }
 }
 
-type Ask = { text: string; from?: string; selection?: string[] }
+type Ask = { text: string; from?: string; selection?: string[]; to?: 'board' | 'teammate' }
 
 /** Ask Claude. `selection` is the text of what the person selected on the board ("about this"). */
 export async function askClaude(roomId: string, ask: Ask) {

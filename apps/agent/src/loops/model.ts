@@ -45,7 +45,8 @@ type LoopName = keyof typeof TIMEOUT_MS
 
 /**
  * Run one model call with a deadline, and log it as one line: room, loop, run
- * id, model, time, tokens (cache reads and writes too), tool calls, outcome.
+ * id, model, time, tokens (cache reads and writes too), tool calls, outcome,
+ * plus the caller's `fields` (how long the work waited in the queue, which ask).
  * Throws when the call fails or times out, so the caller can retry.
  */
 export async function timedCall<T>(
@@ -53,15 +54,19 @@ export async function timedCall<T>(
   loop: LoopName,
   model: string,
   call: (abortSignal: AbortSignal) => Promise<{ result: T; usage?: unknown; tools?: string[] }>,
+  fields: Record<string, unknown> = {},
 ): Promise<T> {
   const run = runId()
   const t0 = Date.now()
   try {
     const { result, usage, tools } = await call(AbortSignal.timeout(TIMEOUT_MS[loop]))
-    log(roomId, loop, { run, model, ms: Date.now() - t0, ...usageFields(usage), tools, outcome: 'ok' })
+    log(roomId, loop, { run, model, ...fields, ms: Date.now() - t0, ...usageFields(usage), tools, outcome: 'ok' })
     return result
   } catch (err) {
-    log(roomId, loop, { run, model, ms: Date.now() - t0, outcome: 'error', reason: failureReason(err), error: errorText(err) })
+    log(roomId, loop, { run, model, ...fields, ms: Date.now() - t0, outcome: 'error', reason: failureReason(err), error: errorText(err) })
     throw err
   }
 }
+
+/** For the log: how long a piece of work waited before its call started. */
+export const waited = (since: number | undefined) => (since ? Date.now() - since : undefined)

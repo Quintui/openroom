@@ -21,10 +21,13 @@ export const PAPER: Record<Note['kind'], string> = {
   number: '#ebe7df',
 }
 
-/** The agenda, then decisions / actions / open questions as counts you can open. `notes` skips deleted stickies. */
-export function BoardSummary({ topics, notes }: { topics: Topic[]; notes: Note[] }) {
+/**
+ * The agenda (the topic being discussed now on the button), then decisions /
+ * actions / open questions as counts you can open. `notes` skips deleted stickies.
+ */
+export function BoardSummary({ topics, current, notes }: { topics: Topic[]; current?: string; notes: Note[] }) {
   const { revealOnBoard } = useFocus()
-  const latest = topics.at(-1)
+  const latest = topics.find(t => t.id === current) ?? topics.at(-1)
   return (
     <div className="flex min-w-0 flex-1 items-center gap-1 max-sm:overflow-x-auto">
       {latest && (
