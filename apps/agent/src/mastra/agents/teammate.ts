@@ -40,15 +40,15 @@ const MAX_POSTS = 2
 
 /**
  * Anthropic's web search, capped at 3 searches a run (the run also has a
- * 90 s deadline). Mastra's `webSearchTool` placeholder always maps to the
- * older web_search_20250305 with no cap, so the provider tool is given
- * directly: web_search_20260209 filters results in code before they reach
- * the context (fewer tokens, better pages). The newer web_search_20260318
- * isn't in the provider bundled with Mastra 1.87 yet.
+ * 90 s deadline). Given as the provider tool directly because Mastra's
+ * `webSearchTool` placeholder has no cap. This is web_search_20250305 on
+ * purpose: the newer web_search_20260209 filters results with code execution,
+ * and Mastra replays those blocks in a way Opus 5.5's thinking check rejects
+ * ("thinking block bound to a different conversation") on the step after.
  */
 const webSearch = {
   type: 'provider-defined' as const,
-  id: 'anthropic.web_search_20260209' as const,
+  id: 'anthropic.web_search_20250305' as const,
   name: 'web_search',
   args: { maxUses: 3 },
 }

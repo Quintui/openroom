@@ -2,6 +2,7 @@ import type { Mastra } from '@mastra/core'
 import { RequestContext } from '@mastra/core/request-context'
 import type { Suggestion } from '@openroom/shared'
 import { env } from '../env.ts'
+import { log } from '../log.ts'
 import type { TeammateRequestContext } from '../mastra/agents/teammate.ts'
 import { rooms } from '../room/store.ts'
 import { anthropicOptions, modelId, timedCall, waited } from './model.ts'
@@ -104,6 +105,12 @@ export async function runTeammate(
       }
       return { result: undefined, usage: await stream.totalUsage, tools }
     }, { ask: ask?.id, waitedMs: waited(ask?.createdAt), lines: room.segments.length })
+  } catch (err) {
+    // A run can fail after `suggest` already posted (e.g. a later step is rejected by
+    // the API). The answer is out, so count the ask as answered: retrying would post
+    // the same answer twice.
+    if (!requestContext.get('posted').length) throw err
+    log(roomId, 'teammate', { event: 'failed after posting', ask: ask?.id, error: String((err as Error)?.message ?? err).slice(0, 200) })
   } finally {
     rooms.setTeammate(roomId, 'idle')
   }

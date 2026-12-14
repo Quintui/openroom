@@ -222,6 +222,26 @@ describe('a meeting', () => {
     expect(m.room.notice).toBeUndefined()
   })
 
+  it('a run that fails after it already posted counts as answered: no retry, no second answer', async () => {
+    let calls = 0
+    const m = await meeting({
+      teammate: async function* (call): AsyncIterable<Chunk> {
+        calls++
+        // `suggest` posted the answer, then a later step of the same run failed
+        const posted = (call.options.requestContext as { get(k: 'posted'): unknown[] }).get('posted')
+        posted.push({ title: 'Stripe: 100 req/s', text: 'Default in live mode.', sources: [] })
+        yield toolCall('suggest')
+        yield { type: 'error', payload: { error: new Error('Invalid `signature` in `thinking` block') } }
+      },
+    })
+    m.controller.ask('what is the rate limit?', 'Anna', undefined, 'teammate')
+    await tick()
+    await tick(30_000)
+    expect(calls).toBe(1)
+    expect(m.room.notice).toBeUndefined()
+    await m.controller.end()
+  })
+
   it('the board agent refreshes on its timer only when there is something new', async () => {
     const m = await meeting()
     await tick(25_000)
