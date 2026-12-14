@@ -2,12 +2,6 @@
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
 
-/*
- * openroom's theme: shadcn neutral, Geist + Geist Mono, near-black primary,
- * and one warm accent that always means "Claude" (its cursor, its activity,
- * the words it picked up).
- */
-
 @custom-variant dark (&:is(.dark *));
 
 @theme inline {
@@ -50,6 +44,7 @@
   /* openroom's own */
   --color-claude: var(--claude);
   --color-claude-soft: var(--claude-soft);
+  --color-paper: var(--paper);
   --color-live: var(--live);
   --color-success: var(--success);
 
@@ -61,44 +56,43 @@
 }
 
 :root {
-  --radius: 0.625rem;
-  --background: oklch(1 0 0);
-  --foreground: oklch(0.16 0.004 286);
-  --card: oklch(1 0 0);
-  --card-foreground: oklch(0.16 0.004 286);
-  --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.16 0.004 286);
-  --primary: oklch(0.21 0.006 286);
-  --primary-foreground: oklch(0.985 0 0);
-  --secondary: oklch(0.967 0.001 286);
-  --secondary-foreground: oklch(0.21 0.006 286);
-  --muted: oklch(0.967 0.001 286);
-  --muted-foreground: oklch(0.52 0.012 286);
-  --accent: oklch(0.967 0.001 286);
-  --accent-foreground: oklch(0.21 0.006 286);
-  --destructive: oklch(0.577 0.245 27.325);
-  --border: oklch(0.92 0.004 286);
-  --input: oklch(0.92 0.004 286);
-  --ring: oklch(0.705 0.015 286);
-  --chart-1: oklch(0.66 0.13 42);
-  --chart-2: oklch(0.21 0.006 286);
-  --chart-3: oklch(0.55 0.012 286);
-  --chart-4: oklch(0.7 0.012 286);
-  --chart-5: oklch(0.85 0.006 286);
-  --sidebar: oklch(0.985 0.001 286);
-  --sidebar-foreground: oklch(0.16 0.004 286);
-  --sidebar-primary: oklch(0.21 0.006 286);
-  --sidebar-primary-foreground: oklch(0.985 0 0);
-  --sidebar-accent: oklch(0.955 0.002 286);
-  --sidebar-accent-foreground: oklch(0.21 0.006 286);
-  --sidebar-border: oklch(0.92 0.004 286);
-  --sidebar-ring: oklch(0.705 0.015 286);
-
-  /* Claude's colour (the canvas cursor uses the same: #d97757) */
-  --claude: oklch(0.66 0.13 42);
-  --claude-soft: oklch(0.66 0.13 42 / 0.12);
-  --live: oklch(0.63 0.22 25);
-  --success: oklch(0.6 0.13 155);
+  --radius: 0.75rem;
+  --paper: #f7f7fb;
+  --background: #fff;
+  --foreground: #201e32;
+  --card: var(--background);
+  --card-foreground: var(--foreground);
+  --popover: var(--background);
+  --popover-foreground: var(--foreground);
+  --primary: #5a43d6;
+  --primary-foreground: white;
+  --secondary: #eeebff;
+  --secondary-foreground: #5138bf;
+  --muted: #f2f2f7;
+  --muted-foreground: #67667b;
+  --accent: var(--secondary);
+  --accent-foreground: var(--secondary-foreground);
+  --destructive: #bd2738;
+  --border: #e4e3ed;
+  --input: #d3d1e1;
+  --ring: #7965de;
+  --chart-1: #d97757;
+  --chart-2: var(--primary);
+  --chart-3: #428374;
+  --chart-4: #437dc2;
+  --chart-5: #ba8736;
+  --sidebar: var(--background);
+  --sidebar-foreground: var(--foreground);
+  --sidebar-primary: var(--primary);
+  --sidebar-primary-foreground: var(--primary-foreground);
+  --sidebar-accent: var(--accent);
+  --sidebar-accent-foreground: var(--accent-foreground);
+  --sidebar-border: var(--border);
+  --sidebar-ring: var(--ring);
+  --claude: #c35a36;
+  --claude-soft: #fff0e8;
+  --live: #e63c56;
+  --success: #14785c;
 }
 
 @layer base {
@@ -121,8 +115,8 @@
   }
   /* the board's canvas: a faint dot grid */
   .canvas-dots {
-    background-color: #fafafa;
-    background-image: radial-gradient(circle at 1px 1px, oklch(0 0 0 / 0.08) 1px, transparent 0);
+    background-color: var(--paper);
+    background-image: radial-gradient(circle at 1px 1px, #d9d7e8 1px, transparent 0);
     background-size: 20px 20px;
   }
   /* the exact words a sticky came from */
@@ -146,5 +140,32 @@
 .caret::after { content: ""; display: inline-block; width: 1.5px; height: 1em; margin-left: 2px; vertical-align: -0.15em; background: var(--muted-foreground); animation: caret 1s steps(1) infinite; }
 
 @media (prefers-reduced-motion: reduce) {
-  .animate-rise { animation: none; }
+  .animate-rise, .caret::after, .animate-pulse, .animate-spin { animation: none; }
+}
+
+@layer components {
+  .board-dock {
+    @apply pointer-events-auto flex items-center gap-1 rounded-2xl border bg-background p-1.5;
+    box-shadow: 0 2px 4px #24204808, 0 6px 20px #2420480d;
+  }
+  .workspace-card {
+    @apply rounded-3xl border bg-background;
+    box-shadow: 0 2px 3px #24184c04, 0 12px 32px -20px #24184c24;
+  }
+  .wordmark {
+    @apply inline-flex items-center gap-2 text-xl font-bold tracking-tighter;
+  }
+}
+
+@layer utilities {
+  .speaker [data-slot="avatar-fallback"] {
+    background: var(--speaker-bg);
+    color: var(--speaker-ink);
+    font-weight: 600;
+  }
+  .speaker[data-tone="0"] { --speaker-bg: #e4deff; --speaker-ink: #5132ad; }
+  .speaker[data-tone="1"] { --speaker-bg: #caf2e8; --speaker-ink: #116757; }
+  .speaker[data-tone="2"] { --speaker-bg: #ffdfed; --speaker-ink: #952b64; }
+  .speaker[data-tone="3"] { --speaker-bg: #dbeaff; --speaker-ink: #25528d; }
+  .speaker[data-tone="4"] { --speaker-bg: #ffe9ba; --speaker-ink: #815108; }
 }

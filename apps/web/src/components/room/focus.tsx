@@ -53,23 +53,34 @@ export function flash(el: Element | null) {
   )
 }
 
-export function FocusProvider({ children }: { children: React.ReactNode }) {
+type ProviderProps = { children: React.ReactNode; showBoard: () => void; showTranscript: () => void }
+
+export function FocusProvider({ children, showBoard, showTranscript }: ProviderProps): React.JSX.Element {
   const [focus, setFocus] = useState<Focus>(null)
   const lastTouch = useRef(0)
   const boardApi = useRef<BoardApi | null>(null)
 
-  const revealSegment = useCallback((segmentId: string) => {
-    const el = document.querySelector(`[data-seg="${segmentId}"]`)
-    el?.scrollIntoView({ block: 'center', behavior: 'smooth' })
-    flash(el)
-  }, [])
+  const revealSegment: Ctx['revealSegment'] = useCallback(
+    (segmentId: string): void => {
+      showTranscript()
+      requestAnimationFrame((): void => {
+        const el: Element | null = document.querySelector(`[data-seg="${segmentId}"]`)
+        el?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+        flash(el)
+      })
+    },
+    [showTranscript],
+  )
 
   const value = useMemo<Ctx>(
     () => ({
       focus,
       setFocus,
       revealSegment,
-      revealOnBoard: t => boardApi.current?.reveal(t),
+      revealOnBoard: (target: BoardTarget): void => {
+        showBoard()
+        boardApi.current?.reveal(target)
+      },
       boardApi,
       touchBoard: () => {
         lastTouch.current = Date.now()
@@ -79,7 +90,7 @@ export function FocusProvider({ children }: { children: React.ReactNode }) {
         lastTouch.current = 0
       },
     }),
-    [focus, revealSegment],
+    [focus, revealSegment, showBoard],
   )
   return <FocusContext.Provider value={value}>{children}</FocusContext.Provider>
 }

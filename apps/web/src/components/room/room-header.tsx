@@ -1,69 +1,162 @@
 'use client'
 
 import { useState } from 'react'
-import { Check, ChevronsUpDown, Copy, Download, Link2, Loader2, PenLine, Radio } from 'lucide-react'
+import {
+  Check,
+  ChevronDown,
+  Copy,
+  Download,
+  Link2,
+  Loader2,
+  PanelRight,
+  PenLine,
+  Radio,
+  type LucideIcon,
+} from 'lucide-react'
 import type { Room } from '@openroom/shared'
-import { Avatar, AvatarFallback, AvatarGroup } from '@/components/ui/avatar'
+import { Logo } from '@/components/brand'
+import { People } from '@/components/people'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuGroup,
   DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
-import { clock, initials, meetingNow, toMarkdown } from '@/lib/format'
+import { clock, meetingNow, toMarkdown } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
-const STATUS = {
-  joining: { label: 'Joining the call', icon: Loader2, spin: true },
-  listening: { label: 'Listening', icon: Radio, spin: false },
-  thinking: { label: 'Thinking', icon: Loader2, spin: true },
-  drawing: { label: 'Drawing', icon: PenLine, spin: false },
-  ended: { label: 'Meeting ended', icon: Check, spin: false },
-} as const
+type Status = { label: string; icon: LucideIcon }
+const STATUS: Record<Room['status'], Status> = {
+  joining: { label: 'Joining the call', icon: Loader2 },
+  listening: { label: 'Listening', icon: Radio },
+  thinking: { label: 'Thinking', icon: Loader2 },
+  drawing: { label: 'Drawing', icon: PenLine },
+  ended: { label: 'Meeting ended', icon: Check },
+}
 
-export function RoomHeader({ room }: { room: Room }) {
-  const [copied, setCopied] = useState<string | null>(null)
-  const status = STATUS[room.status]
-  const live = room.status !== 'ended' && room.status !== 'joining'
-  const busy = room.status === 'thinking' || room.status === 'drawing'
+type HeaderProps = { room: Room; panelOpen: boolean; togglePanel: () => void }
+type CopyKind = 'link' | 'md'
+type Feedback = CopyKind | 'error' | null
 
-  const copy = async (what: string, text: string) => {
-    await navigator.clipboard.writeText(text)
-    setCopied(what)
-    setTimeout(() => setCopied(null), 1800)
-  }
-
-  const download = () => {
-    const blob = new Blob([toMarkdown(room)], { type: 'text/markdown' })
-    const a = document.createElement('a')
-    a.href = URL.createObjectURL(blob)
-    a.download = `${room.title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.md`
-    a.click()
-    URL.revokeObjectURL(a.href)
+export function RoomHeader({ room, panelOpen, togglePanel }: HeaderProps): React.JSX.Element {
+  const [copied, setCopied]: [Feedback, (kind: Feedback) => void] = useState<Feedback>(null)
+  async function copy(what: CopyKind): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(what === 'md' ? toMarkdown(room) : location.href)
+      setCopied(what)
+    } catch {
+      setCopied('error')
+    }
+    setTimeout((): void => setCopied(null), 1800)
   }
 
   return (
-    <header className="flex h-12 shrink-0 items-center gap-1.5 border-b bg-background px-3">
-      <a href="/" className="flex items-center gap-2 rounded-md px-1.5 py-1 hover:bg-muted" aria-label="openroom home">
+    <header className="flex h-16 min-w-0 items-center gap-2 border-b bg-background px-3 sm:gap-4 sm:px-5">
+      <a href="/" className="flex items-center gap-2 rounded-lg" aria-label="openroom home">
         <Logo />
+        <span className="hidden text-lg font-bold tracking-tighter xl:inline">openroom</span>
       </a>
-      <span className="text-lg font-light text-border">/</span>
+      <span className="hidden h-6 border-l sm:block" />
+      <MeetingMenu room={room} copyNotes={(): void => void copy('md')} />
+      <MeetingStatus room={room} />
+      <div className="ml-auto hidden shrink-0 sm:block">
+        <People names={room.participants} />
+      </div>
+      <Button className="h-9 max-sm:ml-auto" onClick={(): void => void copy('link')} aria-label="Copy board link">
+        {copied === 'link' ? <Check /> : <Link2 />}
+        <span className="hidden sm:inline" aria-live="polite">
+          {copied === 'link'
+            ? 'Copied'
+            : copied === 'md'
+              ? 'Notes copied'
+              : copied === 'error'
+                ? 'Copy failed'
+                : 'Share'}
+        </span>
+      </Button>
+      <Button
+        variant={panelOpen ? 'secondary' : 'ghost'}
+        size="icon-lg"
+        aria-expanded={panelOpen}
+        aria-controls="conversation"
+        aria-label="Toggle transcript"
+        title="Toggle transcript"
+        onClick={togglePanel}
+      >
+        <PanelRight />
+      </Button>
+    </header>
+  )
+}
 
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button variant="ghost" className="gap-1.5 px-2 font-medium">
-            {room.title}
-            <ChevronsUpDown className="text-muted-foreground" />
-          </Button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="start" className="w-60">
-          <DropdownMenuLabel className="text-xs text-muted-foreground">Meeting notes</DropdownMenuLabel>
-          <DropdownMenuItem onSelect={() => void copy('md', toMarkdown(room))}>
+function MeetingStatus({ room }: { room: Room }): React.JSX.Element {
+  const { label, icon: Icon }: Status = STATUS[room.status]
+  const ended: boolean = room.status === 'ended'
+  const joining: boolean = room.status === 'joining'
+  const busy: boolean = room.status === 'thinking' || room.status === 'drawing'
+  const message: string = ((joining || ended) && room.notice) || label
+  return (
+    <div className="flex shrink-0 items-center gap-3 text-sm text-muted-foreground">
+      {!joining && (
+        <span className="tabular flex items-center gap-1.5 font-mono text-xs">
+          {!ended && <span className="size-2 rounded-full bg-live" />}
+          {clock(meetingNow(room.segments))}
+        </span>
+      )}
+      {room.agent === 'scripted' && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Badge variant="secondary" className="hidden sm:inline-flex">
+              Replay
+            </Badge>
+          </TooltipTrigger>
+          <TooltipContent>Recorded meeting with scripted Claude responses</TooltipContent>
+        </Tooltip>
+      )}
+      <span
+        role="status"
+        title={message}
+        className={cn('flex items-center gap-1.5', busy && 'text-claude', ended && 'text-success')}
+      >
+        <Icon className={cn('size-4', Icon === Loader2 && 'animate-spin')} />
+        <span className="max-w-40 truncate max-md:sr-only xl:max-w-72">{message}</span>
+      </span>
+    </div>
+  )
+}
+
+function MeetingMenu({ room, copyNotes }: { room: Room; copyNotes: () => void }): React.JSX.Element {
+  function download(): void {
+    const blob: Blob = new Blob([toMarkdown(room)], { type: 'text/markdown' })
+    const link: HTMLAnchorElement = document.createElement('a')
+    link.href = URL.createObjectURL(blob)
+    link.download = `${room.title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.md`
+    link.click()
+    URL.revokeObjectURL(link.href)
+  }
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button variant="ghost" className="min-w-0 shrink px-1">
+          <span className="truncate text-base font-semibold tracking-tight">{room.title}</span>
+          <ChevronDown />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="start" className="w-60">
+        <DropdownMenuGroup>
+          <DropdownMenuLabel>Meeting notes</DropdownMenuLabel>
+          <div className="px-2 pb-2 text-sm text-muted-foreground md:hidden">
+            {room.agent === 'scripted' && 'Replay · '}
+            {room.notice || STATUS[room.status].label}
+            <p className="wrap-anywhere">{room.participants.join(', ')}</p>
+          </div>
+          <DropdownMenuItem onSelect={copyNotes}>
             <Copy /> Copy as Markdown
           </DropdownMenuItem>
           <DropdownMenuItem onSelect={download}>
@@ -79,80 +172,8 @@ export function RoomHeader({ room }: { room: Room }) {
               </DropdownMenuItem>
             </>
           )}
-        </DropdownMenuContent>
-      </DropdownMenu>
-
-      {live && (
-        <Badge variant="outline" className="gap-1.5 rounded-full font-mono font-normal tabular text-muted-foreground">
-          <span className="relative flex size-1.5">
-            <span className="absolute inset-0 animate-ping rounded-full bg-live opacity-60" />
-            <span className="relative size-1.5 rounded-full bg-live" />
-          </span>
-          {clock(meetingNow(room.segments))}
-        </Badge>
-      )}
-      {room.agent === 'scripted' && (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Badge variant="secondary" className="cursor-default rounded-full font-normal text-muted-foreground">
-              Replay
-            </Badge>
-          </TooltipTrigger>
-          <TooltipContent className="max-w-[260px]">
-            A recorded call with a recorded agent run, so it works without an API key and looks the same every time.
-          </TooltipContent>
-        </Tooltip>
-      )}
-
-      <div className="ml-auto flex items-center gap-3">
-        <span
-          className={cn(
-            'flex items-center gap-1.5 text-sm',
-            busy ? 'text-claude' : room.status === 'ended' ? 'text-success' : 'text-muted-foreground',
-          )}
-        >
-          <status.icon className={cn('size-3.5', status.spin && 'animate-spin')} />
-          {room.notice && (room.status === 'joining' || room.status === 'ended') ? room.notice : status.label}
-        </span>
-
-        {room.participants.length > 0 && (
-          <AvatarGroup>
-            {room.participants.map(p => (
-              <Tooltip key={p}>
-                <TooltipTrigger asChild>
-                  <Avatar size="sm" className="ring-2 ring-background">
-                    <AvatarFallback className="text-[11px] font-medium">{initials(p)}</AvatarFallback>
-                  </Avatar>
-                </TooltipTrigger>
-                <TooltipContent>{p}</TooltipContent>
-              </Tooltip>
-            ))}
-          </AvatarGroup>
-        )}
-
-        <Button variant="outline" className="shadow-xs" onClick={() => void copy('link', location.href)}>
-          {copied === 'link' ? <Check className="text-success" /> : <Link2 />}
-          {copied === 'link' ? 'Copied' : copied === 'md' ? 'Notes copied' : 'Share'}
-        </Button>
-      </div>
-    </header>
-  )
-}
-
-/** A black tile with a board line and Claude's dot. */
-export function Logo({ className }: { className?: string }) {
-  return (
-    <svg viewBox="0 0 24 24" className={cn('size-6', className)} aria-hidden>
-      <rect width="24" height="24" rx="6" fill="var(--primary)" />
-      <path
-        d="M6.5 14.5 L10 11 L12.5 13 L17 8.5"
-        fill="none"
-        stroke="var(--primary-foreground)"
-        strokeWidth="1.8"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-      <circle cx="17.5" cy="16.5" r="2" fill="var(--claude)" />
-    </svg>
+        </DropdownMenuGroup>
+      </DropdownMenuContent>
+    </DropdownMenu>
   )
 }

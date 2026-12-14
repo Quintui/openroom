@@ -2,42 +2,60 @@
 
 import { useActionState } from 'react'
 import { useSearchParams } from 'next/navigation'
-import { ArrowRight, Loader2 } from 'lucide-react'
+import { ArrowRight, Loader2, LockKeyhole } from 'lucide-react'
+import { BoardArt, Wordmark } from '@/components/brand'
 import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
-import { Logo } from '@/components/room/room-header'
+import { Field, FieldGroup } from '@/components/ui/field'
+import { InputGroup, InputGroupAddon, InputGroupInput } from '@/components/ui/input-group'
 import { signIn } from './actions'
 
-/** The team password page: one field, then back to the board you were opening. */
-export function LoginForm() {
-  const next = useSearchParams().get('next') ?? '/'
-  const [error, action, pending] = useActionState(signIn, null)
-
+export function LoginForm(): React.JSX.Element {
+  const next: string = useSearchParams().get('next') ?? '/'
+  const [error, action, pending]: [string | null, (data: FormData) => void, boolean] = useActionState(signIn, null)
   return (
-    <div className="relative flex min-h-dvh items-center justify-center px-6">
-      <div className="canvas-dots pointer-events-none absolute inset-0 [mask-image:radial-gradient(ellipse_50%_50%_at_50%_45%,black,transparent)]" />
-      <form action={action} className="animate-rise relative w-full max-w-sm rounded-2xl border bg-background p-6 shadow-sm">
-        <Logo className="size-8" />
-        <h1 className="mt-5 text-xl font-semibold tracking-tight">Sign in to openroom</h1>
-        <p className="mt-1 text-sm text-muted-foreground">Enter your team&apos;s password to open the board.</p>
-        <input type="hidden" name="next" value={next} />
-        <Input
-          name="password"
-          type="password"
-          autoFocus
-          required
-          placeholder="Team password"
-          aria-label="Team password"
-          aria-invalid={!!error || undefined}
-          className="mt-5 h-10"
-        />
-        {error && <p className="mt-2 text-sm text-destructive">{error}</p>}
-        <Button type="submit" size="lg" className="mt-4 h-10 w-full" disabled={pending}>
-          {pending && <Loader2 className="animate-spin" />}
-          Continue
-          <ArrowRight />
-        </Button>
-      </form>
-    </div>
+    <main className="grid min-h-dvh place-items-center bg-paper p-5">
+      <section className="workspace-card w-full max-w-md overflow-hidden">
+        <div className="canvas-dots grid h-44 place-items-center border-b">
+          <BoardArt className="w-56" />
+        </div>
+        <div className="p-7 sm:p-10">
+          <Wordmark />
+          <h1 className="mt-6 text-2xl font-semibold tracking-tight">Sign in to your workspace</h1>
+          <p className="mt-2 text-sm text-muted-foreground">Use your team password to open meeting boards.</p>
+          <form action={action} className="mt-6">
+            <input type="hidden" name="next" value={next} />
+            <FieldGroup>
+              <Field data-invalid={!!error}>
+                <label htmlFor="password" className="text-sm font-medium">
+                  Team password
+                </label>
+                <InputGroup className="h-12">
+                  <InputGroupAddon>
+                    <LockKeyhole className="size-4" />
+                  </InputGroupAddon>
+                  <InputGroupInput
+                    id="password"
+                    name="password"
+                    type="password"
+                    required
+                    autoComplete="current-password"
+                    placeholder="Enter password…"
+                    aria-invalid={!!error}
+                  />
+                </InputGroup>
+                {error && (
+                  <p role="alert" className="text-sm">
+                    {error}
+                  </p>
+                )}
+              </Field>
+              <Button type="submit" size="lg" className="h-12" disabled={pending}>
+                {pending && <Loader2 className="animate-spin" />} Continue <ArrowRight data-icon="inline-end" />
+              </Button>
+            </FieldGroup>
+          </form>
+        </div>
+      </section>
+    </main>
   )
 }

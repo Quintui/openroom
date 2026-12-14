@@ -1,9 +1,15 @@
 'use client'
 
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import dynamic from 'next/dynamic'
 import Link from 'next/link'
-import type { Note } from '@openroom/shared'
+import type { Note, Room } from '@openroom/shared'
+import { FileText, PanelsTopLeft } from 'lucide-react'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { MeetingNotes } from './meeting-notes'
+import { BoardSummary } from './board-summary'
+import { cn } from '@/lib/utils'
+import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useRoom } from '@/lib/use-room'
@@ -14,66 +20,108 @@ import { TranscriptPanel } from './transcript-panel'
 // tldraw needs the browser
 const Whiteboard = dynamic(() => import('./whiteboard/whiteboard'), {
   ssr: false,
-  loading: () => <div className="canvas-dots" />,
+  loading: () => <div className="canvas-dots flex-1" />,
 })
 
-/**
- * The live board people open from the link the bot posts in the call.
- *
- *   ┌ header: title ⌄ · live clock · status · people · copy link ───────────────┐
- *   │ transcript (what's said)   │ whiteboard (what it means, tldraw)           │
- *   │ turns, underlined quotes,  │ stickies by topic · sorted clusters ·        │
- *   │ Claude's activity          │ diagram · options · timeline, Claude's cursor│
- *   │ [ask Claude …]             │ [tools]                  [zoom · follow]     │
- *   └────────────────────────────┴──────────────────────────────────────────────┘
- *
- * Conversation on the left, what it turns into on the right: a new sticky's
- * words lift off the transcript and fly to it on the whiteboard.
- */
-export function RoomView({ roomId }: { roomId: string }) {
-  const { room, missing } = useRoom(roomId)
-
+export function RoomView({ roomId }: { roomId: string }): React.JSX.Element {
+  const { room, missing }: ReturnType<typeof useRoom> = useRoom(roomId)
   if (missing) {
     return (
-      <div className="flex h-dvh flex-col items-center justify-center gap-3 text-center">
-        <span className="font-mono text-xs text-muted-foreground">room {roomId}</span>
-        <h1 className="text-3xl font-semibold tracking-tight">This board isn&apos;t here</h1>
-        <p className="max-w-[420px] text-sm text-muted-foreground">
-          The meeting may have ended, or the openroom server restarted (rooms live in memory).
-        </p>
-        <Button asChild className="mt-2">
-          <Link href="/">Start a new board</Link>
+      <Empty className="canvas-dots min-h-dvh">
+        <EmptyHeader>
+          <EmptyTitle>Board unavailable</EmptyTitle>
+          <EmptyDescription>Check the link or find a saved meeting in your workspace.</EmptyDescription>
+        </EmptyHeader>
+        <Button asChild>
+          <Link href="/">Back to meetings</Link>
         </Button>
-      </div>
+      </Empty>
     )
   }
-
   if (!room) {
     return (
-      <div className="grid h-dvh grid-rows-[48px_1fr]">
-        <div className="border-b" />
-        <div className="grid grid-cols-[380px_1fr]">
-          <div className="space-y-4 border-r bg-sidebar p-4">
-            {[0, 1, 2].map(i => (
-              <Skeleton key={i} className="h-16" />
-            ))}
+      <div className="flex h-dvh flex-col" role="status" aria-label="Opening board…">
+        <div className="border-b p-4">
+          <Skeleton className="h-8 w-64" />
+        </div>
+        <div className="flex min-h-0 flex-1">
+          <div className="canvas-dots flex-1" />
+          <div className="hidden w-100 flex-col gap-6 border-l p-5 lg:flex">
+            <Skeleton className="h-6 w-32" />
+            <Skeleton className="h-20" />
+            <Skeleton className="h-28" />
           </div>
-          <div className="canvas-dots" />
         </div>
       </div>
     )
+  }
+  return <Workspace room={room} />
+}
+
+// Mounted only after the browser receives its first room snapshot.
+function Workspace({ room }: { room: Room }): React.JSX.Element {
+  const [panelOpen, setPanelOpen]: [boolean, (value: boolean) => void] = useState(
+    (): boolean => window.matchMedia('(min-width: 1024px)').matches,
+  )
+  const [artifact, setArtifact]: [string, (value: string) => void] = useState('board')
+  const [feed, setFeed]: [string, (value: string) => void] = useState('transcript')
+
+  function ask(): void {
+    setPanelOpen(true)
+    setFeed('claude')
+    requestAnimationFrame((): void => document.getElementById('meeting-ask')?.focus())
   }
 
   return (
-    <FocusProvider>
-      <div className="grid h-dvh grid-rows-[48px_minmax(0,1fr)] overflow-hidden">
-        <RoomHeader room={room} />
-        <div className="grid min-h-0 grid-cols-[380px_minmax(0,1fr)]">
-          <TranscriptPanel room={room} />
-          <Whiteboard room={room} />
+    <FocusProvider
+      showBoard={(): void => {
+        setArtifact('board')
+        if (window.matchMedia('(max-width: 1023px)').matches) setPanelOpen(false)
+      }}
+      showTranscript={(): void => setFeed('transcript')}
+    >
+      <div className="flex h-dvh flex-col overflow-hidden">
+        <RoomHeader room={room} panelOpen={panelOpen} togglePanel={(): void => setPanelOpen(!panelOpen)} />
+        <div className="relative flex min-h-0 flex-1">
+          <Tabs value={artifact} onValueChange={setArtifact} className="min-w-0 flex-1 gap-0">
+            <div className="flex h-14 shrink-0 items-center gap-3 border-b px-3 sm:px-5">
+              <TabsList aria-label="Meeting views">
+                <TabsTrigger value="board">
+                  <PanelsTopLeft />
+                  Board
+                </TabsTrigger>
+                <TabsTrigger value="notes">
+                  <FileText />
+                  Notes
+                </TabsTrigger>
+              </TabsList>
+              <BoardSummary room={room} />
+            </div>
+            <div className="relative isolate min-h-0 flex-1">
+              <TabsContent
+                value="board"
+                forceMount
+                className="absolute inset-0 flex data-[state=inactive]:invisible data-[state=inactive]:flex data-[state=inactive]:opacity-0"
+              >
+                <Whiteboard room={room} onAsk={ask} />
+              </TabsContent>
+              <TabsContent value="notes" className="absolute inset-0 overflow-y-auto bg-background">
+                <MeetingNotes room={room} />
+              </TabsContent>
+            </div>
+          </Tabs>
+          <div
+            id="conversation"
+            className={cn(
+              'absolute inset-y-0 right-0 z-20 flex w-full max-w-100 shrink-0 lg:static lg:w-[clamp(22rem,28vw,25rem)]',
+              !panelOpen && 'hidden',
+            )}
+          >
+            <TranscriptPanel room={room} visible={panelOpen} feed={feed} setFeed={setFeed} />
+          </div>
         </div>
+        {panelOpen && artifact === 'board' && feed === 'transcript' && <FlyingQuotes notes={room.notes} />}
       </div>
-      <FlyingQuotes notes={room.notes} />
     </FocusProvider>
   )
 }
@@ -89,10 +137,10 @@ function FlyingQuotes({ notes }: { notes: Note[] }) {
 
   useEffect(() => {
     if (seen.current === null) {
-      seen.current = new Set(notes.map(n => n.id))
+      seen.current = new Set(notes.map((n) => n.id))
       return
     }
-    const fresh = notes.filter(n => !seen.current!.has(n.id))
+    const fresh = notes.filter((n) => !seen.current!.has(n.id))
     for (const n of fresh) seen.current.add(n.id)
     if (!fresh.length || matchMedia('(prefers-reduced-motion: reduce)').matches) return
     requestAnimationFrame(() => fresh.forEach((n, i) => setTimeout(() => fly(n, boardApi.current), i * 160)))

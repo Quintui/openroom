@@ -25,6 +25,7 @@ import { Input } from '@/components/ui/input'
 import { askClaude } from '@/lib/use-room'
 import { cn } from '@/lib/utils'
 import { useFocus, type BoardTarget } from '../focus'
+import { PAPER } from '../board-summary'
 import { BoardChrome } from './chrome'
 import { ClaudeMarker } from './marker'
 
@@ -66,12 +67,12 @@ const assets: TLAssetStore = {
   resolve: asset => asset.props.src,
 }
 
-export default function Whiteboard({ room }: { room: Room }) {
+export default function Whiteboard({ room, onAsk }: { room: Room; onAsk: () => void }): React.JSX.Element {
   const [editor, setEditor] = useState<Editor | null>(null)
   const marker = useRef(new ClaudeMarker()).current
   const focus = useFocus()
   const store = useSync({ uri: `${syncUrl()}/connect/${room.id}`, assets })
-  const empty = useValue('empty', () => !editor?.getCurrentPageShapes().some(s => s.meta.or), [editor])
+  const empty: boolean = useValue('empty', (): boolean => !editor?.getCurrentPageShapes().length, [editor])
 
   // opening the board mid-meeting: show everything; after that, follow Claude
   useAutoFollow(editor, focus)
@@ -107,7 +108,7 @@ export default function Whiteboard({ room }: { room: Room }) {
 
   return (
     <WhiteboardContext.Provider value={{ room, marker }}>
-      <main className="relative min-h-0 overflow-hidden bg-[#fafafa]" onWheelCapture={touch} onPointerDownCapture={touch}>
+      <main className="@container relative isolate min-h-0 min-w-0 flex-1 overflow-hidden bg-paper" onWheelCapture={touch} onPointerDownCapture={touch}>
         {store.status === 'error' ? (
           <div className="absolute inset-0 flex items-center justify-center text-sm text-muted-foreground">
             Couldn&apos;t reach the whiteboard. Is the agent running?
@@ -132,7 +133,7 @@ export default function Whiteboard({ room }: { room: Room }) {
             />
           </div>
         )}
-        {editor && store.status === 'synced-remote' && <BoardChrome editor={editor} room={room} empty={empty} />}
+        {editor && store.status === 'synced-remote' && <BoardChrome editor={editor} room={room} empty={empty} onAsk={onAsk} />}
       </main>
     </WhiteboardContext.Provider>
   )
@@ -177,7 +178,7 @@ function setupEditor(editor: Editor) {
   const light = base.colors.light
   const note = (k: keyof typeof light, fill: string) => {
     const c = light[k]
-    return typeof c === 'object' ? { ...c, noteFill: fill, noteText: '#18181b' } : c
+    return typeof c === 'object' ? { ...c, noteFill: fill, noteText: '#201e32' } : c
   }
   const theme: TLTheme = {
     ...base,
@@ -186,14 +187,14 @@ function setupEditor(editor: Editor) {
       ...base.colors,
       light: {
         ...light,
-        background: '#fafafa',
-        text: '#18181b',
-        yellow: note('yellow', '#fff1b8'),
-        'light-green': note('light-green', '#d9f2df'),
-        'light-blue': note('light-blue', '#dceaff'),
-        'light-violet': note('light-violet', '#e9e3ff'),
-        grey: note('grey', '#ebebee'),
-        blue: { ...light.blue, solid: '#0a84ff', semi: '#e3efff', frameHeadingStroke: '#0a84ff', frameText: '#0071e3' },
+        background: '#f7f7fb',
+        text: '#201e32',
+        yellow: note('yellow', PAPER.idea),
+        'light-green': note('light-green', PAPER.decision),
+        'light-blue': note('light-blue', PAPER.action),
+        'light-violet': note('light-violet', PAPER.question),
+        grey: note('grey', PAPER.number),
+        blue: { ...light.blue, solid: '#6751d9', semi: '#efecff', frameHeadingStroke: '#6751d9', frameText: '#4e35bc' },
       } as TLTheme['colors']['light'],
     },
   }
@@ -247,16 +248,16 @@ function idsFor(editor: Editor, t: BoardTarget): TLShapeId[] {
   return []
 }
 
-/** The "Now discussing" panel covers the top of the canvas: keep content below it. */
-const CHROME_TOP = 150
-const CHROME_BOTTOM = 70
+/** Leave space for the frame captions and the floating bottom controls. */
+const CHROME_TOP: number = 20
 
-/** Move the camera so `b` fills the free area (below the top panel, above the toolbar). */
+/** Move the camera so `b` fills the free area (above the toolbar). */
 function cameraTo(editor: Editor, b: Box, opts: { maxZoom?: number; animate?: boolean; margin?: number } = {}) {
   const { maxZoom = 1, animate = true, margin = 48 } = opts
   const vp = editor.getViewportScreenBounds()
   const freeW = vp.w - margin * 2
-  const freeH = vp.h - CHROME_TOP - CHROME_BOTTOM - margin * 2
+  const controls: number = vp.w < 680 ? 160 : vp.w < 890 ? 104 : 72
+  const freeH: number = vp.h - CHROME_TOP - controls - margin * 2
   const z = Math.max(0.1, Math.min(maxZoom, freeW / b.w, freeH / b.h))
   // camera x/y: page point shown at the screen's top-left is (-x, -y)
   const left = (vp.w / z - b.w) / 2
@@ -360,7 +361,7 @@ function SelectionAsk() {
       const b = editor.getSelectionScreenBounds()
       if (!b) return null
       const c = editor.getContainer().getBoundingClientRect()
-      return { x: b.midX - c.left, y: b.minY - c.top }
+      return { x: b.midX - c.left, y: b.minY - c.top, width: c.width }
     },
     [editor],
   )
@@ -373,6 +374,8 @@ function SelectionAsk() {
 
   if (!ids.length || !at || (!idle && !open)) return null
 
+  const halfWidth: number = Math.min(open ? 180 : 100, at.width / 2 - 8)
+  const left: number = Math.max(halfWidth + 8, Math.min(at.width - halfWidth - 8, at.x))
   const describe = () =>
     ids.map(id => {
       const s = editor.getShape(id)
@@ -394,13 +397,14 @@ function SelectionAsk() {
   return (
     <div
       className="pointer-events-auto absolute z-[400] -translate-x-1/2 -translate-y-full pb-3"
-      style={{ left: at.x, top: at.y }}
+      style={{ left, top: Math.max(60, at.y) }}
       onPointerDown={stopEventPropagation}
       onWheel={stopEventPropagation}
     >
       {open ? (
         <form
-          className="animate-rise flex w-[360px] items-center gap-1 rounded-xl border bg-background p-1 pl-3 shadow-md"
+          style={{ width: halfWidth * 2 }}
+          className="animate-rise flex items-center gap-1 rounded-xl border bg-background p-1 pl-3 shadow-md"
           onSubmit={e => {
             e.preventDefault()
             void send()
@@ -409,6 +413,7 @@ function SelectionAsk() {
           <Sparkles className="size-4 shrink-0 text-claude" />
           <Input
             autoFocus
+            aria-label="Ask about the selection"
             value={text}
             onChange={e => setText(e.target.value)}
             onKeyDown={e => {

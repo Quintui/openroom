@@ -1,140 +1,117 @@
 'use client'
 
 import { useRouter } from 'next/navigation'
-import { useCallback, useState } from 'react'
-import { ArrowRight, Link2, Loader2, Play } from 'lucide-react'
-import { Badge } from '@/components/ui/badge'
+import { useState, type ChangeEvent, type FormEvent } from 'react'
+import { ArrowRight, FastForward, Loader2, Play, Video } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
+import { Field, FieldGroup } from '@/components/ui/field'
+import { InputGroup, InputGroupAddon, InputGroupInput } from '@/components/ui/input-group'
 import { createRoom } from '@/lib/use-room'
 import { MeetingList } from './meeting-list'
-import { Logo } from './room/room-header'
+import { BoardArt, Wordmark } from './brand'
 
-const MEET = /meet\.google\.com\/[a-z]{3}-[a-z]{4}-[a-z]{3}/
+const MEET: RegExp = /meet\.google\.com\/[a-z]{3}-[a-z]{4}-[a-z]{3}/
+type Mode = 'meet' | 'demo' | 'fast'
 
-const STEPS = [
-  { title: 'Paste a Meet link', text: 'openroom joins the call as a guest and listens.' },
-  { title: 'Share one link', text: 'It posts the board link in the call chat.' },
-  { title: 'Watch it fill in', text: 'Decisions, actions and diagrams appear as you talk.' },
-]
+export function StartMeeting(): React.JSX.Element {
+  return (
+    <main className="min-h-dvh bg-paper px-4 pb-16 sm:px-8">
+      <div className="mx-auto max-w-5xl">
+        <header className="flex h-24 items-center sm:h-28">
+          <Wordmark />
+        </header>
+        <section className="workspace-card relative isolate overflow-hidden p-6 sm:p-10 md:p-12">
+          <div className="canvas-dots absolute inset-y-0 right-0 -z-10 hidden w-1/2 mask-l-from-40% lg:block" />
+          <BoardArt className="absolute top-1/2 right-6 -z-10 hidden w-[36%] -translate-y-1/2 lg:block" />
+          <h1 className="text-3xl font-semibold tracking-tight sm:text-4xl">Start a meeting</h1>
+          <p className="mt-3 max-w-md text-pretty leading-6 text-muted-foreground">
+            Invite Claude to your Google Meet to capture decisions, action items and diagrams on a shared whiteboard.
+          </p>
+          <LaunchControls />
+        </section>
+        <MeetingList />
+      </div>
+    </main>
+  )
+}
 
-/**
- * Home: paste a Google Meet link (the bot joins and posts the board link), or
- * replay the demo meeting. Below it, every past meeting with its saved board.
- */
-export function StartMeeting() {
-  const router = useRouter()
-  const [url, setUrl] = useState('')
-  const [busy, setBusy] = useState<string | null>(null)
-  const [error, setError] = useState<string>()
-  // with past meetings, the list replaces the how-it-works steps
-  const [meetings, setMeetings] = useState(0)
-  const onLoaded = useCallback((n: number) => setMeetings(n), [])
+function LaunchControls(): React.JSX.Element {
+  const router: ReturnType<typeof useRouter> = useRouter()
+  const [url, setUrl]: [string, (value: string) => void] = useState('')
+  const [busy, setBusy]: [Mode | null, (mode: Mode | null) => void] = useState<Mode | null>(null)
+  const [error, setError]: [string, (message: string) => void] = useState('')
 
-  async function start(key: string, body: Record<string, unknown>) {
-    setBusy(key)
-    setError(undefined)
+  async function start(mode: Mode): Promise<void> {
+    if (busy) return
+    if (mode === 'meet' && !MEET.test(url)) {
+      setError('Paste a Google Meet link like meet.google.com/abc-defg-hij.')
+      return
+    }
+    setBusy(mode)
+    setError('')
     try {
-      const { url } = await createRoom(body)
-      router.push(url)
-    } catch (err) {
+      const room: Awaited<ReturnType<typeof createRoom>> = await createRoom(
+        mode === 'meet'
+          ? { source: 'recall', meetingUrl: url.trim(), title: 'Team meeting' }
+          : { source: 'mock', title: 'Mobile checkout launch', speed: mode === 'fast' ? 3 : 1 },
+      )
+      router.push(room.url)
+    } catch (err: unknown) {
       setError(err instanceof Error ? err.message : String(err))
       setBusy(null)
     }
   }
 
-  const validUrl = MEET.test(url)
-
   return (
-    <div className="relative flex min-h-dvh flex-col overflow-x-hidden">
-      {/* the board's dot grid, fading out towards the edges */}
-      <div className="canvas-dots pointer-events-none absolute inset-0 [mask-image:radial-gradient(ellipse_60%_55%_at_50%_42%,black,transparent)]" />
-
-      <header className="relative z-10 flex h-14 items-center gap-2.5 px-6">
-        <Logo />
-        <span className="text-[15px] font-semibold tracking-tight">openroom</span>
-        <Badge variant="outline" className="ml-1 rounded-full text-muted-foreground">
-          Open source
-        </Badge>
-      </header>
-
-      <main
-        className={`relative z-10 mx-auto flex w-full max-w-xl flex-col items-center justify-center px-6 text-center ${meetings ? 'min-h-[68dvh] pb-12' : 'flex-1 pb-28'}`}
-      >
-        <Badge variant="outline" className="animate-rise h-7 gap-2 rounded-full bg-background px-3 text-muted-foreground">
-          <span className="size-1.5 rounded-full bg-claude" />
-          Claude joins your Google Meet
-        </Badge>
-        <h1 className="animate-rise mt-6 text-5xl leading-[1.05] font-semibold tracking-[-0.035em] text-balance">
-          A live whiteboard for every meeting
-        </h1>
-        <p className="animate-rise mt-4 max-w-md text-base leading-relaxed text-pretty text-muted-foreground">
-          openroom listens to the call and draws along: decisions, action items and diagrams, on a board everyone
-          can edit.
-        </p>
-
-        <form
-          className="animate-rise mt-8 flex w-full items-center gap-1 rounded-xl border bg-background p-1.5 shadow-xs transition-[border-color,box-shadow] focus-within:border-ring focus-within:ring-3 focus-within:ring-ring/20"
-          onSubmit={e => {
-            e.preventDefault()
-            if (validUrl) void start('meet', { source: 'recall', meetingUrl: url.trim(), title: 'Team meeting' })
-          }}
-        >
-          <Link2 className="ml-2 size-4 shrink-0 text-muted-foreground" />
-          <Input
-            value={url}
-            onChange={e => setUrl(e.target.value)}
-            placeholder="meet.google.com/abc-defg-hij"
-            className="h-9 border-0 bg-transparent px-1.5 shadow-none focus-visible:ring-0 dark:bg-transparent"
-            aria-label="Google Meet link"
-          />
-          <Button type="submit" size="lg" className="px-3.5" disabled={!validUrl || !!busy}>
-            {busy === 'meet' && <Loader2 className="animate-spin" />}
-            Join call
-            <ArrowRight />
+    <form
+      className="mt-7 max-w-lg"
+      onSubmit={(event: FormEvent<HTMLFormElement>): void => {
+        event.preventDefault()
+        void start('meet')
+      }}
+    >
+      <FieldGroup className="gap-3">
+        <Field data-invalid={!!error}>
+          <div className="flex flex-col gap-2 sm:flex-row">
+            <InputGroup className="h-12">
+              <InputGroupAddon>
+                <Video className="size-5" />
+              </InputGroupAddon>
+              <InputGroupInput
+                name="meeting"
+                inputMode="url"
+                aria-label="Google Meet link"
+                autoComplete="off"
+                spellCheck={false}
+                aria-invalid={!!error}
+                placeholder="meet.google.com/abc-defg-hij"
+                value={url}
+                onChange={(event: ChangeEvent<HTMLInputElement>): void => {
+                  setUrl(event.target.value)
+                  setError('')
+                }}
+              />
+            </InputGroup>
+            <Button type="submit" size="lg" className="h-12 px-5" disabled={!!busy}>
+              {busy === 'meet' && <Loader2 className="animate-spin" />} Join call <ArrowRight data-icon="inline-end" />
+            </Button>
+          </div>
+          {error && (
+            <p role="alert" className="text-sm">
+              {error}
+            </p>
+          )}
+        </Field>
+        <div className="-ml-2 flex flex-wrap items-center gap-1">
+          <Button type="button" variant="ghost" disabled={!!busy} onClick={(): void => void start('demo')}>
+            {busy === 'demo' ? <Loader2 className="animate-spin" /> : <Play data-icon="inline-start" />} Replay a demo
           </Button>
-        </form>
-        {error && <p className="mt-3 text-sm text-destructive">{error}</p>}
-
-        <div className="animate-rise mt-5 flex items-center gap-2 text-sm text-muted-foreground">
-          <span>No call handy?</span>
-          <Button
-            variant="secondary"
-            size="sm"
-            disabled={!!busy}
-            onClick={() => void start('demo', { source: 'mock', title: 'Mobile checkout launch' })}
-          >
-            {busy === 'demo' ? <Loader2 className="animate-spin" /> : <Play />}
-            Replay a demo
-          </Button>
-          <Button
-            variant="ghost"
-            size="sm"
-            className="text-muted-foreground"
-            disabled={!!busy}
-            onClick={() => void start('fast', { source: 'mock', title: 'Mobile checkout launch', speed: 3 })}
-          >
-            {busy === 'fast' && <Loader2 className="animate-spin" />}
-            3× speed
+          <span className="h-4 border-l" />
+          <Button type="button" variant="ghost" disabled={!!busy} onClick={(): void => void start('fast')}>
+            {busy === 'fast' ? <Loader2 className="animate-spin" /> : <FastForward data-icon="inline-start" />} 3× speed
           </Button>
         </div>
-      </main>
-
-      <MeetingList onLoaded={onLoaded} />
-
-      <footer className={`relative z-10 mx-auto grid w-full max-w-3xl grid-cols-3 gap-8 px-6 pb-12 ${meetings ? 'hidden' : ''}`}>
-        {STEPS.map((s, i) => (
-          <div key={s.title} className="text-sm">
-            <div className="flex items-center gap-2 font-medium">
-              <span className="flex size-5 items-center justify-center rounded-full border font-mono text-[11px] text-muted-foreground">
-                {i + 1}
-              </span>
-              {s.title}
-            </div>
-            <p className="mt-1.5 pl-7 leading-snug text-muted-foreground">{s.text}</p>
-          </div>
-        ))}
-      </footer>
-    </div>
+      </FieldGroup>
+    </form>
   )
 }

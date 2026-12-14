@@ -1,118 +1,184 @@
 'use client'
 
 import Link from 'next/link'
-import { useEffect, useState } from 'react'
-import { Trash2 } from 'lucide-react'
+import { useEffect, useState, type ChangeEvent, type Dispatch, type SetStateAction } from 'react'
+import { Clock3, PanelsTopLeft, Search, Trash2 } from 'lucide-react'
 import type { RoomSummary } from '@openroom/shared'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty'
+import { InputGroup, InputGroupAddon, InputGroupInput } from '@/components/ui/input-group'
+import { Skeleton } from '@/components/ui/skeleton'
 import { AGENT_URL } from '@/lib/use-room'
 import { duration } from '@/lib/format'
+import { People } from './people'
 
-/** Past and live meetings, newest first. Each opens its saved board. */
-export function MeetingList({ onLoaded }: { onLoaded?: (count: number) => void }) {
-  const [meetings, setMeetings] = useState<RoomSummary[] | null>(null)
+type History = RoomSummary[] | null
 
-  useEffect(() => {
-    fetch(`${AGENT_URL}/rooms`)
-      .then(r => (r.ok ? r.json() : []))
-      .then((list: RoomSummary[]) => {
-        setMeetings(list)
-        onLoaded?.(list.length)
-      })
-      .catch(() => setMeetings([]))
-  }, [onLoaded])
+export function MeetingList(): React.JSX.Element {
+  const [meetings, setMeetings]: [History, Dispatch<SetStateAction<History>>] = useState<History>(null)
+  const [query, setQuery]: [string, (value: string) => void] = useState('')
+  const [error, setError]: [string, (value: string) => void] = useState('')
 
-  if (!meetings?.length) return null
+  useEffect((): (() => void) => {
+    const controller: AbortController = new AbortController()
+    async function load(): Promise<void> {
+      try {
+        const response: Response = await fetch(`${AGENT_URL}/rooms`, { signal: controller.signal })
+        if (!response.ok) throw new Error()
+        setMeetings(await response.json())
+      } catch {
+        if (!controller.signal.aborted) setError('Couldn’t load your meetings. Refresh to try again.')
+      }
+    }
+    void load()
+    return (): void => controller.abort()
+  }, [])
 
-  async function remove(id: string) {
-    const res = await fetch(`${AGENT_URL}/rooms/${id}`, { method: 'DELETE' })
-    if (res.ok) setMeetings(m => m?.filter(x => x.id !== id) ?? null)
+  async function remove(id: string): Promise<void> {
+    setError('')
+    try {
+      const response: Response = await fetch(`${AGENT_URL}/rooms/${id}`, { method: 'DELETE' })
+      if (!response.ok) throw new Error()
+      setMeetings((rows: History): History => rows?.filter((row: RoomSummary): boolean => row.id !== id) ?? null)
+    } catch {
+      setError('Couldn’t delete this meeting. Try again.')
+    }
   }
 
+  const term: string = query.trim().toLowerCase()
+  const filtered: RoomSummary[] =
+    meetings?.filter((m: RoomSummary): boolean =>
+      [m.title, ...m.topics, ...m.participants].some((text: string): boolean => text.toLowerCase().includes(term)),
+    ) ?? []
+
   return (
-    <section className="relative z-10 mx-auto w-full max-w-3xl px-6 pb-16">
-      <div className="mb-3 flex items-baseline justify-between">
-        <h2 className="text-sm font-medium">Meetings</h2>
-        <span className="tabular text-xs text-muted-foreground">{meetings.length}</span>
+    <section className="mt-10">
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <h2 className="flex items-center gap-3 text-xl font-semibold tracking-tight">
+          Recent meetings {meetings && meetings.length > 0 && <Badge variant="secondary">{meetings.length}</Badge>}
+        </h2>
+        {!!meetings?.length && (
+          <InputGroup className="h-9 w-full sm:w-60">
+            <InputGroupAddon>
+              <Search className="size-4" />
+            </InputGroupAddon>
+            <InputGroupInput
+              type="search"
+              aria-label="Search meetings"
+              placeholder="Search meetings…"
+              value={query}
+              onChange={(event: ChangeEvent<HTMLInputElement>): void => setQuery(event.target.value)}
+            />
+          </InputGroup>
+        )}
       </div>
-      <ul className="space-y-2">
-        {meetings.map(m => (
-          <MeetingRow key={m.id} meeting={m} onDelete={() => void remove(m.id)} />
+      {error && (
+        <p role="alert" className="mb-4 text-sm text-destructive">
+          {error}
+        </p>
+      )}
+      {!meetings && !error && <Skeleton className="h-44" aria-label="Loading meetings…" />}
+      {meetings &&
+        (filtered.length ? (
+          <ul className="workspace-card divide-y overflow-hidden">
+            {filtered.map((m: RoomSummary): React.JSX.Element => (
+              <MeetingRow key={m.id} meeting={m} onDelete={(): void => void remove(m.id)} />
+            ))}
+          </ul>
+        ) : (
+          <Empty className="border bg-background">
+            <EmptyHeader>
+              <EmptyTitle>{meetings.length ? 'No matching meetings' : 'Your first board will appear here'}</EmptyTitle>
+              <EmptyDescription>
+                {meetings.length
+                  ? 'Search by title, topic or participant.'
+                  : 'Paste a Meet link above, admit openroom to the call and share the board. Claude draws as you talk.'}
+              </EmptyDescription>
+            </EmptyHeader>
+          </Empty>
         ))}
-      </ul>
     </section>
   )
 }
 
-function MeetingRow({ meeting: m, onDelete }: { meeting: RoomSummary; onDelete: () => void }) {
-  const [confirm, setConfirm] = useState(false)
-  const live = m.status !== 'ended'
-  // real calls are all "Team meeting": the first topic says more
-  const title = m.title === 'Team meeting' && m.topics[0] ? m.topics[0] : m.title
-  const rest = m.topics.filter(t => t !== title)
-  const counts = [
-    m.decisions && `${m.decisions} ${m.decisions === 1 ? 'decision' : 'decisions'}`,
-    m.actions && `${m.actions} ${m.actions === 1 ? 'action' : 'actions'}`,
-    !m.decisions && !m.actions && `${m.notes} ${m.notes === 1 ? 'note' : 'notes'}`,
-  ].filter(Boolean)
+function MeetingRow({ meeting: m, onDelete }: { meeting: RoomSummary; onDelete: () => void }): React.JSX.Element {
+  const [confirm, setConfirm]: [boolean, (value: boolean) => void] = useState(false)
+  const live: boolean = m.status !== 'ended'
+  const title: string = m.title === 'Team meeting' && m.topics[0] ? m.topics[0] : m.title
+  const counts: string[] = []
+  if (m.decisions) counts.push(`${m.decisions} decision${m.decisions === 1 ? '' : 's'}`)
+  if (m.actions) counts.push(`${m.actions} action${m.actions === 1 ? '' : 's'}`)
+  if (!counts.length) counts.push(`${m.notes} note${m.notes === 1 ? '' : 's'}`)
+  const topic: string | undefined = m.topics.find((name: string): boolean => name !== title)
 
   return (
-    <li className="group relative">
+    <li className="relative hover:bg-paper">
       <Link
         href={`/r/${m.id}`}
-        className="flex items-center gap-4 rounded-lg border bg-background px-4 py-3 pr-12 transition-colors hover:border-foreground/20"
+        className="flex items-center gap-5 py-5 pr-16 pl-4 focus-visible:ring-2 focus-visible:ring-inset sm:pl-6"
       >
+        <span className="hidden size-11 shrink-0 place-items-center rounded-xl bg-secondary text-primary sm:grid">
+          <PanelsTopLeft className="size-5" />
+        </span>
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
-            <span className="truncate text-[15px] font-medium">{title}</span>
+            <span className="truncate font-semibold tracking-tight">{title}</span>
             {live && (
-              <Badge variant="outline" className="gap-1.5 rounded-full text-claude">
-                <span className="size-1.5 animate-pulse rounded-full bg-claude" />
+              <Badge variant="secondary">
+                <span className="size-1.5 rounded-full bg-live" />
                 Live
               </Badge>
             )}
-            {m.source === 'mock' && (
-              <Badge variant="outline" className="rounded-full font-normal text-muted-foreground">
-                Demo
-              </Badge>
-            )}
+            {m.source === 'mock' && <Badge variant="outline">Demo</Badge>}
           </div>
-          <p className="mt-0.5 truncate text-sm text-muted-foreground">
-            {[rest.join(' · '), counts.join(' · ')].filter(Boolean).join(' — ') || 'Nothing on the board yet'}
+          <p className="mt-1 truncate text-sm text-muted-foreground" title={m.topics.join(' · ')}>
+            {counts.join(' · ')}
+            {topic && ` · ${topic}`}
           </p>
+          <span className="text-xs text-muted-foreground sm:hidden">
+            {when(m.createdAt)} · {duration(m.durationMs)}
+          </span>
         </div>
-        <div className="shrink-0 text-right text-xs leading-5 text-muted-foreground">
-          <div>{when(m.createdAt)}</div>
-          <div className="tabular">
+        <div className="hidden items-center gap-2 text-sm text-muted-foreground md:flex">
+          <People names={m.participants} />
+          {!!m.participants.length && (
+            <span>
+              {m.participants.length} {m.participants.length === 1 ? 'person' : 'people'}
+            </span>
+          )}
+        </div>
+        <div className="hidden w-36 flex-col items-end gap-1 text-sm text-muted-foreground sm:flex">
+          <span>{when(m.createdAt)}</span>
+          <span className="tabular flex items-center gap-1.5 text-xs">
+            <Clock3 className="size-3.5" />
             {duration(m.durationMs)}
-            {m.participants.length > 0 && ` · ${m.participants.length} ${m.participants.length === 1 ? 'person' : 'people'}`}
-          </div>
+          </span>
         </div>
       </Link>
       {!live && (
         <Button
           variant={confirm ? 'destructive' : 'ghost'}
           size={confirm ? 'xs' : 'icon-sm'}
-          className={`absolute top-1/2 right-2 -translate-y-1/2 transition-opacity ${confirm ? '' : 'text-muted-foreground opacity-0 group-hover:opacity-100 focus-visible:opacity-100'}`}
-          aria-label="Delete meeting"
-          onClick={() => (confirm ? onDelete() : setConfirm(true))}
-          onBlur={() => setConfirm(false)}
+          className="absolute top-1/2 right-2 -translate-y-1/2"
+          aria-label={confirm ? 'Confirm deletion' : 'Delete meeting'}
+          onClick={(): void => (confirm ? onDelete() : setConfirm(true))}
+          onBlur={(): void => setConfirm(false)}
         >
-          {confirm ? 'Delete' : <Trash2 />}
+          {confirm ? 'Delete' : <Trash2 className="text-muted-foreground" />}
         </Button>
       )}
     </li>
   )
 }
 
-/** "Today 14:05", "Yesterday 09:30", "Dec 9" */
-function when(ms: number) {
-  const d = new Date(ms)
-  const time = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-  const day = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime()
-  const diff = Math.round((day(new Date()) - day(d)) / 86_400_000)
-  if (diff === 0) return `Today ${time}`
-  if (diff === 1) return `Yesterday ${time}`
+function when(ms: number): string {
+  const d: Date = new Date(ms)
+  const time: string = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+  const day: (date: Date) => number = (date: Date): number =>
+    new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime()
+  const diff: number = Math.round((day(new Date()) - day(d)) / 86_400_000)
+  if (diff === 0) return `Today, ${time}`
+  if (diff === 1) return `Yesterday, ${time}`
   return d.toLocaleDateString([], { month: 'short', day: 'numeric', ...(diff > 300 ? { year: 'numeric' } : {}) })
 }
