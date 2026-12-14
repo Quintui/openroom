@@ -366,7 +366,7 @@ function SuggestionCard({ suggestion: s }: { suggestion: Suggestion }): React.JS
         <span className="font-medium">Claude</span>
         <span className="flex min-w-0 items-center gap-1 text-muted-foreground">
           <Icon className="size-3.5 shrink-0 text-claude" />
-          <span className="truncate">{s.kind === 'answer' && s.askedBy ? `answered ${s.askedBy}` : label}</span>
+          <span className="truncate">{s.kind === 'answer' && s.askedBy && s.askedBy !== 'Board' ? `answered ${s.askedBy}` : label}</span>
         </span>
         <span className="tabular ml-auto font-mono text-[11px] text-muted-foreground">{clock(s.atMs)}</span>
       </div>
