@@ -57,27 +57,27 @@
 
 :root {
   --radius: 0.75rem;
-  --paper: #f7f7fb;
+  --paper: #f8f7f4;
   --background: #fff;
-  --foreground: #201e32;
+  --foreground: #1f1e1c;
   --card: var(--background);
   --card-foreground: var(--foreground);
   --popover: var(--background);
   --popover-foreground: var(--foreground);
-  --primary: #5a43d6;
+  --primary: #1f1e1c;
   --primary-foreground: white;
-  --secondary: #eeebff;
-  --secondary-foreground: #5138bf;
-  --muted: #f2f2f7;
-  --muted-foreground: #67667b;
+  --secondary: #f1efea;
+  --secondary-foreground: #1f1e1c;
+  --muted: #f4f3ef;
+  --muted-foreground: #6b6963;
   --accent: var(--secondary);
   --accent-foreground: var(--secondary-foreground);
   --destructive: #bd2738;
-  --border: #e4e3ed;
-  --input: #d3d1e1;
-  --ring: #7965de;
+  --border: #e7e4dd;
+  --input: #d9d5cc;
+  --ring: #a9a397;
   --chart-1: #d97757;
-  --chart-2: var(--primary);
+  --chart-2: #8a8579;
   --chart-3: #428374;
   --chart-4: #437dc2;
   --chart-5: #ba8736;
@@ -116,7 +116,7 @@
   /* the board's canvas: a faint dot grid */
   .canvas-dots {
     background-color: var(--paper);
-    background-image: radial-gradient(circle at 1px 1px, #d9d7e8 1px, transparent 0);
+    background-image: radial-gradient(circle at 1px 1px, #dcd8ce 1px, transparent 0);
     background-size: 20px 20px;
   }
   /* the exact words a sticky came from */

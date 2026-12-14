@@ -4,9 +4,9 @@ export function Logo({ className }: { className?: string }): React.JSX.Element {
   return (
     <svg viewBox="0 0 32 32" className={cn('size-8 shrink-0 text-primary', className)} aria-hidden>
       <rect x="1" y="1" width="30" height="30" rx="9" fill="currentColor" />
-      <path d="M8 9.5h11.5a3 3 0 0 1 3 3V24H11a3 3 0 0 1-3-3Z" fill="#b9acff" />
+      <path d="M8 9.5h11.5a3 3 0 0 1 3 3V24H11a3 3 0 0 1-3-3Z" fill="#cfcac0" />
       <path d="M11 7h12a2 2 0 0 1 2 2v8l-5 5h-9Z" fill="white" />
-      <path d="M20 22v-4a1 1 0 0 1 1-1h4Z" fill="#8873ef" />
+      <path d="M20 22v-4a1 1 0 0 1 1-1h4Z" fill="#a39d91" />
     </svg>
   )
 }
@@ -26,7 +26,7 @@ export function BoardArt({ className }: { className?: string }): React.JSX.Eleme
     <svg viewBox="0 0 360 260" className={cn('pointer-events-none text-primary', className)} aria-hidden>
       <defs>
         <filter id="paper-shadow" x="-35%" y="-35%" width="180%" height="190%">
-          <feDropShadow dx="0" dy="7" stdDeviation="6" floodColor="#352952" floodOpacity=".13" />
+          <feDropShadow dx="0" dy="7" stdDeviation="6" floodColor="#2b2925" floodOpacity=".13" />
         </filter>
       </defs>
       <g transform="translate(48 63) rotate(-11)" filter="url(#paper-shadow)">
@@ -35,12 +35,12 @@ export function BoardArt({ className }: { className?: string }): React.JSX.Eleme
         <path d="M25 35H81M25 53H68M25 71H49" stroke="#99650d" strokeWidth="5" strokeLinecap="round" />
       </g>
       <g transform="translate(184 94) rotate(9)" filter="url(#paper-shadow)">
-        <path d="M0 0H119V97L97 119H0Z" fill="#b4a1ff" />
-        <path d="M97 119V97H119Z" fill="#8562e4" />
+        <path d="M0 0H119V97L97 119H0Z" fill="#bcebd7" />
+        <path d="M97 119V97H119Z" fill="#86cfb0" />
         <path
           d="M30 58Q42 69 48 81Q66 48 91 31"
           fill="none"
-          stroke="#402589"
+          stroke="#14785c"
           strokeLinecap="round"
           strokeLinejoin="round"
           strokeWidth="7"

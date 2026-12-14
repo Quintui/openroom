@@ -17,7 +17,7 @@ export const PAPER: Record<Note['kind'], string> = {
   decision: '#bcebd7',
   action: '#c4e1ff',
   question: '#ded1ff',
-  number: '#e5e5f1',
+  number: '#ebe7df',
 }
 
 export function BoardSummary({ room }: { room: Room }): React.JSX.Element {

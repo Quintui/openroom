@@ -178,7 +178,7 @@ function setupEditor(editor: Editor) {
   const light = base.colors.light
   const note = (k: keyof typeof light, fill: string) => {
     const c = light[k]
-    return typeof c === 'object' ? { ...c, noteFill: fill, noteText: '#201e32' } : c
+    return typeof c === 'object' ? { ...c, noteFill: fill, noteText: '#1f1e1c' } : c
   }
   const theme: TLTheme = {
     ...base,
@@ -187,14 +187,14 @@ function setupEditor(editor: Editor) {
       ...base.colors,
       light: {
         ...light,
-        background: '#f7f7fb',
-        text: '#201e32',
+        background: '#f8f7f4',
+        text: '#1f1e1c',
         yellow: note('yellow', PAPER.idea),
         'light-green': note('light-green', PAPER.decision),
         'light-blue': note('light-blue', PAPER.action),
         'light-violet': note('light-violet', PAPER.question),
         grey: note('grey', PAPER.number),
-        blue: { ...light.blue, solid: '#6751d9', semi: '#efecff', frameHeadingStroke: '#6751d9', frameText: '#4e35bc' },
+        blue: { ...light.blue, solid: '#3a3834', semi: '#f1efea', frameHeadingStroke: '#3a3834', frameText: '#1f1e1c' },
       } as TLTheme['colors']['light'],
     },
   }

@@ -76,7 +76,7 @@ function Tools({ editor, onAsk }: { editor: Editor; onAsk?: () => void }): React
       {onAsk && (
         <>
           <Separator orientation="vertical" className="mx-1" />
-          <Button variant="secondary" onClick={onAsk} aria-label="Ask Claude">
+          <Button variant="secondary" onClick={onAsk} aria-label="Ask Claude" className="bg-claude-soft text-claude hover:bg-claude-soft/70">
             <Sparkles className="text-claude" />
             <span className="hidden @min-[540px]:inline">Ask Claude</span>
           </Button>
