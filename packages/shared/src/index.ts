@@ -310,27 +310,8 @@ export const AskBody = z.object({
 })
 export type AskBody = z.infer<typeof AskBody>
 
-// ── team password ────────────────────────────────────────────────────────────
+// ── team password and Meet links (see session.ts and meet.ts) ──────────────
 
-/** Cookie set after someone enters the team password (TEAM_PASSWORD). */
-export const SESSION_COOKIE = 'openroom_session'
-
-/**
- * The cookie's value: a hash of the team password, so the web app and the
- * agent (which checks the whiteboard socket) agree without sharing more than
- * the password. Changing TEAM_PASSWORD signs everyone out.
- */
-export async function sessionToken(password: string) {
-  const bytes = new TextEncoder().encode(`openroom:${password}`)
-  const hash = await crypto.subtle.digest('SHA-256', bytes)
-  return Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('')
-}
-
-/** Read one cookie from a Cookie header. */
-export function readCookie(header: string | null | undefined, name: string) {
-  for (const part of (header ?? '').split(';')) {
-    const [k, ...v] = part.trim().split('=')
-    if (k === name) return decodeURIComponent(v.join('='))
-  }
-  return undefined
-}
+export * from './session'
+export * from './meet'
+export * from './format'
