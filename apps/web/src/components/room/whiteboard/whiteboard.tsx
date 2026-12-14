@@ -6,6 +6,8 @@ import {
   createShapeId,
   createUserId,
   EASINGS,
+  getUserPreferences,
+  setUserPreferences,
   stopEventPropagation,
   Tldraw,
   useEditor,
@@ -13,16 +15,18 @@ import {
   type Editor,
   type TLAssetStore,
   type TLComponents,
+  type TLRecord,
   type TLShapeId,
   type TLTheme,
 } from 'tldraw'
-import { useSync } from '@tldraw/sync'
+import { TLRemoteSyncError, TLSyncErrorCloseEventReason, useSync } from '@tldraw/sync'
 import 'tldraw/tldraw.css'
-import { ArrowUp, Sparkles } from 'lucide-react'
-import type { Room } from '@openroom/shared'
+import { ArrowUp, Loader2, Quote, RotateCw, Sparkles } from 'lucide-react'
+import { LIMITS } from '@openroom/shared'
 import { Button } from '@/components/ui/button'
+import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty'
 import { Input } from '@/components/ui/input'
-import { askClaude } from '@/lib/use-room'
+import { askClaude, signInAgain } from '@/lib/use-room'
 import { cn } from '@/lib/utils'
 import { useFocus, type BoardTarget } from '../focus'
 import { PAPER } from '../board-summary'
@@ -39,9 +43,9 @@ import { ClaudeMarker } from './marker'
  *
  * In this browser:
  *   - the camera follows Claude (tldraw's own "follow user") unless you're
- *     looking around by hand
+ *     looking around, typing or drawing
  *   - hovering a sticky lights up its words in the transcript (and back)
- *   - select anything and ask Claude about it
+ *   - select anything and ask Claude about it, or jump to where it was said
  */
 
 export const CLAUDE = createUserId('claude')
@@ -50,7 +54,10 @@ const syncUrl = () => `${location.protocol === 'https:' ? 'wss' : 'ws'}://${loca
 
 export const noteShapeId = (noteId: string) => createShapeId(`note:${noteId}`)
 
-type Ctx = { room: Room; marker: ClaudeMarker }
+/** How the whiteboard socket is doing, for the header's "Reconnecting…" badge. */
+export type BoardState = 'loading' | 'online' | 'offline' | 'error'
+
+type Ctx = { roomId: string; askable: boolean; name: string; marker: ClaudeMarker }
 const WhiteboardContext = createContext<Ctx | null>(null)
 const useWhiteboard = () => useContext(WhiteboardContext)!
 
@@ -67,12 +74,33 @@ const assets: TLAssetStore = {
   resolve: asset => asset.props.src,
 }
 
-export default function Whiteboard({ room, onAsk }: { room: Room; onAsk: () => void }): React.JSX.Element {
+type WhiteboardProps = {
+  roomId: string
+  ended: boolean
+  /** show "Ask Claude" (not once the meeting ended, not in replays) */
+  askable: boolean
+  /** your name, on your cursor */
+  name: string
+  onAsk: () => void
+  onState: (state: BoardState) => void
+}
+
+export default function Whiteboard({ roomId, ended, askable, name, onAsk, onState }: WhiteboardProps) {
   const [editor, setEditor] = useState<Editor | null>(null)
   const marker = useRef(new ClaudeMarker()).current
   const focus = useFocus()
-  const store = useSync({ uri: `${syncUrl()}/connect/${room.id}`, assets })
-  const empty: boolean = useValue('empty', (): boolean => !editor?.getCurrentPageShapes().length, [editor])
+  const store = useSync({ uri: `${syncUrl()}/connect/${roomId}`, assets })
+  const empty = useValue('empty', () => !editor?.getCurrentPageShapes().length, [editor])
+  const state: BoardState =
+    store.status === 'synced-remote' ? store.connectionStatus : store.status === 'error' ? 'error' : 'loading'
+
+  useEffect(() => onState(state), [state, onState])
+
+  // your cursor carries your name (tldraw keeps it in its user preferences)
+  useEffect(() => {
+    const prefs = getUserPreferences()
+    if ((prefs.name ?? '') !== name) setUserPreferences({ ...prefs, name })
+  }, [name])
 
   // opening the board mid-meeting: show everything; after that, follow Claude
   useAutoFollow(editor, focus)
@@ -81,7 +109,7 @@ export default function Whiteboard({ room, onAsk }: { room: Room; onAsk: () => v
   useEffect(() => {
     if (!editor) return
     focus.boardApi.current = {
-      reveal: (t: BoardTarget) => {
+      reveal: t => {
         const bounds = boundsOf(editor, idsFor(editor, t))
         if (!bounds) return
         focus.touchBoard()
@@ -102,17 +130,19 @@ export default function Whiteboard({ room, onAsk }: { room: Room; onAsk: () => v
     }
   }, [editor, focus, marker])
 
-  const touch = () => {
-    focus.touchBoard()
-  }
+  // pointer, wheel and keys on the board pause following Claude for a while
+  const touch = () => focus.touchBoard()
 
   return (
-    <WhiteboardContext.Provider value={{ room, marker }}>
-      <main className="@container relative isolate min-h-0 min-w-0 flex-1 overflow-hidden bg-paper" onWheelCapture={touch} onPointerDownCapture={touch}>
+    <WhiteboardContext.Provider value={{ roomId, askable, name, marker }}>
+      <main
+        className="@container relative isolate min-h-0 min-w-0 flex-1 overflow-hidden bg-paper"
+        onWheelCapture={touch}
+        onPointerDownCapture={touch}
+        onKeyDownCapture={touch}
+      >
         {store.status === 'error' ? (
-          <div className="absolute inset-0 flex items-center justify-center text-sm text-muted-foreground">
-            Couldn&apos;t reach the whiteboard. Is the agent running?
-          </div>
+          <SyncError error={store.error} />
         ) : store.status === 'loading' ? (
           <div className="canvas-dots absolute inset-0" />
         ) : (
@@ -133,44 +163,85 @@ export default function Whiteboard({ room, onAsk }: { room: Room; onAsk: () => v
             />
           </div>
         )}
-        {editor && store.status === 'synced-remote' && <BoardChrome editor={editor} room={room} empty={empty} onAsk={onAsk} />}
+        {editor && store.status === 'synced-remote' && (
+          <BoardChrome editor={editor} ended={ended} empty={empty} onAsk={askable ? onAsk : undefined} />
+        )}
       </main>
     </WhiteboardContext.Provider>
+  )
+}
+
+/** The socket gave up for good: say why, and what to do. */
+function SyncError({ error }: { error: Error }) {
+  const reason = error instanceof TLRemoteSyncError ? error.reason : null
+  const expired = reason === TLSyncErrorCloseEventReason.NOT_AUTHENTICATED
+  const gone = reason === TLSyncErrorCloseEventReason.NOT_FOUND
+  return (
+    <Empty className="absolute inset-0">
+      <EmptyHeader>
+        <EmptyTitle>{expired ? 'Your session expired' : gone ? 'This board is gone' : 'Couldn’t reach the whiteboard'}</EmptyTitle>
+        <EmptyDescription>
+          {expired
+            ? 'Sign in again to keep working on the board.'
+            : gone
+              ? 'The meeting may have been deleted.'
+              : 'The server may be restarting. Reload in a moment.'}
+        </EmptyDescription>
+      </EmptyHeader>
+      {!gone && (
+        <Button onClick={() => (expired ? signInAgain() : location.reload())}>
+          {expired ? 'Sign in again' : <><RotateCw /> Reload</>}
+        </Button>
+      )}
+    </Empty>
   )
 }
 
 /**
  * Follow Claude around the board, the way you'd follow a colleague in any
  * multiplayer canvas. Panning or zooming stops it (tldraw does that); it picks
- * up again the next time Claude draws something, unless you touched the board
- * in the last few seconds.
+ * up again the next time Claude moves, unless you touched the board in the last
+ * few seconds, are typing in or drawing a shape, or turned follow off.
  */
 function useAutoFollow(editor: Editor | null, focus: ReturnType<typeof useFocus>) {
   // Read `focus` through an effect event: its value changes on every tab
   // switch and hover, and re-running the effect would fit the whole board
   // again, undoing a reveal that is still animating.
-  const following = useEffectEvent((): boolean => focus.following())
+  const following = useEffectEvent(() => focus.following())
   useEffect(() => {
     if (!editor) return
-    let lastCamera: string | null = null
+
+    // once per editor: the whole board, as soon as it has shapes
     let fitted = false
-    const t = setInterval(() => {
-      const claude = editor.getCollaborators().find(c => c.userId === CLAUDE)
-      if (!fitted && editor.getCurrentPageShapes().length) {
-        fitted = true
-        fitAll(editor, false)
-      }
-      if (!claude?.camera) return
-      const cam = JSON.stringify(claude.camera)
-      const moved = lastCamera !== null && cam !== lastCamera
-      lastCamera = cam
-      if (moved && following() && editor.getInstanceState().followingUserId !== CLAUDE) {
+    const fitOnce = () => {
+      if (fitted || !editor.getCurrentPageShapes().length) return
+      fitted = true
+      fitAll(editor, false)
+    }
+    fitOnce()
+    const offDocument = editor.store.listen(fitOnce, { scope: 'document' })
+
+    // Claude moves its camera to whatever it draws: go along, if you're free
+    const offPresence = editor.store.listen(
+      ({ changes }) => {
+        const moved = Object.values(changes.updated).some(([from, to]) => !sameCamera(claudeCamera(from), claudeCamera(to)))
+        if (!moved || !following()) return
+        if (editor.getInstanceState().followingUserId === CLAUDE) return
+        if (editor.getEditingShapeId() || !editor.isIn('select.idle')) return
         editor.startFollowingUser(CLAUDE)
-      }
-    }, 400)
-    return () => clearInterval(t)
+      },
+      { scope: 'presence', source: 'remote' },
+    )
+    return () => {
+      offDocument()
+      offPresence()
+    }
   }, [editor])
 }
+
+const claudeCamera = (r: TLRecord) => (r.typeName === 'instance_presence' && r.userId === CLAUDE ? r.camera : null)
+const sameCamera = (a: ReturnType<typeof claudeCamera>, b: ReturnType<typeof claudeCamera>) =>
+  a === b || (!!a && !!b && a.x === b.x && a.y === b.y && a.z === b.z)
 
 // ── editor setup ────────────────────────────────────────────────────────────
 
@@ -206,11 +277,17 @@ function setupEditor(editor: Editor) {
   editor.updateInstanceState({ isGridMode: true })
 }
 
+/** The transcript line a shape came from (Claude's shapes carry their segment ids). */
+function sourceOf(editor: Editor, id: TLShapeId | null) {
+  const segs = id ? editor.getShape(id)?.meta.segmentIds : undefined
+  return Array.isArray(segs) && typeof segs[0] === 'string' ? segs[0] : null
+}
+
 /** Hovering or selecting something on the board points at where it was said in the transcript. */
 function linkToTranscript(editor: Editor, focus: ReturnType<typeof useFocus>) {
   let hovered: string | null = null
   let selected: string | null = null
-  const offSession = editor.store.listen(
+  return editor.store.listen(
     () => {
       const h = editor.getHoveredShapeId()
       if (h !== hovered) {
@@ -222,13 +299,12 @@ function linkToTranscript(editor: Editor, focus: ReturnType<typeof useFocus>) {
       const s = editor.getOnlySelectedShapeId()
       if (s !== selected) {
         selected = s
-        const segs = s ? editor.getShape(s)?.meta.segmentIds : undefined
-        if (Array.isArray(segs) && typeof segs[0] === 'string') focus.revealSegment(segs[0])
+        const source = sourceOf(editor, s)
+        if (source) focus.revealSegment(source)
       }
     },
     { scope: 'session' },
   )
-  return offSession
 }
 
 // ── camera ──────────────────────────────────────────────────────────────────
@@ -240,7 +316,8 @@ function boundsOf(editor: Editor, ids: TLShapeId[]) {
 
 /** Shape ids for refs (note ids, node ids, cluster ids…) or a whole region. */
 function idsFor(editor: Editor, t: BoardTarget): TLShapeId[] {
-  const shapes = editor.getCurrentPageShapes().filter(s => s.meta.or)
+  // Claude's shapes: `byClaude`, or `or` on boards saved before the rename
+  const shapes = editor.getCurrentPageShapes().filter(s => s.meta.byClaude || s.meta.or)
   const refs = new Set(t.refs ?? [])
   if (refs.size) {
     const exact = shapes.filter(s => typeof s.meta.ref === 'string' && refs.has(s.meta.ref) && s.type !== 'arrow')
@@ -253,15 +330,15 @@ function idsFor(editor: Editor, t: BoardTarget): TLShapeId[] {
 }
 
 /** Leave space for the frame captions and the floating bottom controls. */
-const CHROME_TOP: number = 20
+const CHROME_TOP = 20
 
 /** Move the camera so `b` fills the free area (above the toolbar). */
 function cameraTo(editor: Editor, b: Box, opts: { maxZoom?: number; animate?: boolean; margin?: number } = {}) {
   const { maxZoom = 1, animate = true, margin = 48 } = opts
   const vp = editor.getViewportScreenBounds()
   const freeW = vp.w - margin * 2
-  const controls: number = vp.w < 680 ? 160 : vp.w < 890 ? 104 : 72
-  const freeH: number = vp.h - CHROME_TOP - controls - margin * 2
+  const controls = vp.w < 680 ? 160 : vp.w < 890 ? 104 : 72
+  const freeH = vp.h - CHROME_TOP - controls - margin * 2
   const z = Math.max(0.1, Math.min(maxZoom, freeW / b.w, freeH / b.h))
   // camera x/y: page point shown at the screen's top-left is (-x, -y)
   const left = (vp.w / z - b.w) / 2
@@ -284,10 +361,13 @@ const components: TLComponents = {
     <>
       <SourceRing />
       <RevealRing />
-      <SelectionAsk />
+      <SelectionTools />
     </>
   ),
 }
+
+/** The outline shows for this long, fading out at the end. */
+const RING_MS = 2000
 
 /** "Show me on the board" from the transcript or the outcomes: a short outline around it. */
 function RevealRing() {
@@ -297,23 +377,36 @@ function RevealRing() {
 
   useEffect(() => {
     let raf = 0
+    // runs only while the outline shows, then stops and forgets the target
     const tick = () => {
-      raf = requestAnimationFrame(tick)
       const t = marker.target
-      if (!t || !ring.current) return
-      const age = performance.now() - marker.pulseAt
+      const el = ring.current
+      if (!t || !el) return
+      const age = performance.now() - marker.pointedAt
+      if (age > RING_MS) {
+        el.style.opacity = '0'
+        marker.target = null
+        return
+      }
       const a = editor.pageToViewport(t.point)
       const z = editor.getZoomLevel()
       const pad = 10
-      Object.assign(ring.current.style, {
+      Object.assign(el.style, {
         transform: `translate(${a.x - pad}px, ${a.y - pad}px)`,
         width: `${t.w * z + pad * 2}px`,
         height: `${t.h * z + pad * 2}px`,
-        opacity: String(age < 1400 ? 1 : Math.max(0, 1 - (age - 1400) / 600)),
+        opacity: String(age < RING_MS - 600 ? 1 : (RING_MS - age) / 600),
       })
+      raf = requestAnimationFrame(tick)
     }
-    raf = requestAnimationFrame(tick)
-    return () => cancelAnimationFrame(raf)
+    marker.onPoint = () => {
+      cancelAnimationFrame(raf)
+      raf = requestAnimationFrame(tick)
+    }
+    return () => {
+      cancelAnimationFrame(raf)
+      marker.onPoint = null
+    }
   }, [editor, marker])
 
   return (
@@ -349,16 +442,34 @@ function SourceRing() {
   )
 }
 
-/** Select anything (Claude's shapes or your own drawing) and ask Claude about it. */
-function SelectionAsk() {
+/** What a selected shape says, as text for Claude: its description and current text, capped. */
+function describe(editor: Editor, id: TLShapeId) {
+  const s = editor.getShape(id)
+  if (!s) return id
+  const own = editor.getShapeUtil(s).getText(s)?.trim()
+  const desc = typeof s.meta.desc === 'string' ? s.meta.desc : `${s.type} someone drew`
+  const text = own && !desc.includes(own) ? `${desc}: ${own}` : desc
+  return text.length > LIMITS.selectionItem ? `${text.slice(0, LIMITS.selectionItem - 1)}…` : text
+}
+
+/**
+ * Next to the selection: "Ask Claude about this" (while the meeting is live),
+ * and "Show source" for Claude's shapes: opens the transcript at the words it
+ * came from (the panel is closed by default on small screens).
+ */
+function SelectionTools() {
   const editor = useEditor()
-  const { room } = useWhiteboard()
+  const { roomId, askable, name } = useWhiteboard()
+  const { revealSegment } = useFocus()
   const [open, setOpen] = useState(false)
   const [text, setText] = useState('')
+  const [sending, setSending] = useState(false)
   const [sent, setSent] = useState(false)
+  const [error, setError] = useState('')
 
   const ids = useValue('selection', () => editor.getSelectedShapeIds(), [editor])
   const idle = useValue('idle', () => editor.isIn('select.idle'), [editor])
+  const source = useValue('selection source', () => sourceOf(editor, editor.getOnlySelectedShapeId()), [editor])
   const at = useValue(
     'selection bounds',
     () => {
@@ -374,28 +485,31 @@ function SelectionAsk() {
     setOpen(false)
     setText('')
     setSent(false)
+    setError('')
   }, [key])
 
-  if (!ids.length || !at || (!idle && !open)) return null
+  if (!ids.length || !at || (!idle && !open) || (!askable && !source)) return null
 
-  const halfWidth: number = Math.min(open ? 180 : 100, at.width / 2 - 8)
-  const left: number = Math.max(halfWidth + 8, Math.min(at.width - halfWidth - 8, at.x))
-  const describe = () =>
-    ids.map(id => {
-      const s = editor.getShape(id)
-      if (!s) return id
-      if (typeof s.meta.desc === 'string') return s.meta.desc
-      const own = editor.getShapeUtil(s).getText(s)
-      return `${s.type} someone drew${own ? `: ${own}` : ''}`
-    })
+  const tooMany = ids.length > LIMITS.selectionItems
+  const halfWidth = Math.min(open ? 180 : 130, at.width / 2 - 8)
+  const left = Math.max(halfWidth + 8, Math.min(at.width - halfWidth - 8, at.x))
 
   const send = async () => {
     const q = text.trim()
-    if (!q) return
-    setSent(true)
-    setOpen(false)
-    setText('')
-    await askClaude(room.id, q, describe()).catch(() => setSent(false))
+    if (!q || sending || tooMany) return
+    setSending(true)
+    setError('')
+    try {
+      await askClaude(roomId, { text: q, from: name, selection: ids.map(id => describe(editor, id)) })
+      setSent(true)
+      setOpen(false)
+      setText('')
+    } catch (err) {
+      // keep the question: fix or retry
+      setError(err instanceof Error ? err.message : 'Couldn’t send. Try again.')
+    } finally {
+      setSending(false)
+    }
   }
 
   return (
@@ -408,39 +522,74 @@ function SelectionAsk() {
       {open ? (
         <form
           style={{ width: halfWidth * 2 }}
-          className="animate-rise flex items-center gap-1 rounded-xl border bg-background p-1 pl-3 shadow-md"
+          className="animate-rise flex flex-col gap-1 rounded-xl border bg-background p-1 pl-3 shadow-md"
           onSubmit={e => {
             e.preventDefault()
             void send()
           }}
         >
-          <Sparkles className="size-4 shrink-0 text-claude" />
-          <Input
-            autoFocus
-            aria-label="Ask about the selection"
-            value={text}
-            onChange={e => setText(e.target.value)}
-            onKeyDown={e => {
-              e.stopPropagation()
-              if (e.key === 'Escape') setOpen(false)
-            }}
-            placeholder={ids.length > 1 ? `Ask about these ${ids.length}…` : 'Ask about this…'}
-            className="h-8 border-0 bg-transparent px-1 shadow-none focus-visible:ring-0 dark:bg-transparent"
-          />
-          <Button type="submit" size="icon-sm" disabled={!text.trim()} aria-label="Ask Claude">
-            <ArrowUp />
-          </Button>
+          <div className="flex items-center gap-1">
+            <Sparkles className="size-4 shrink-0 text-claude" />
+            <Input
+              autoFocus
+              aria-label="Ask about the selection"
+              value={text}
+              maxLength={LIMITS.ask}
+              onChange={e => {
+                setText(e.target.value)
+                setError('')
+              }}
+              onKeyDown={e => {
+                e.stopPropagation()
+                if (e.key === 'Escape') setOpen(false)
+              }}
+              placeholder={ids.length > 1 ? `Ask about these ${ids.length}…` : 'Ask about this…'}
+              className="h-8 border-0 bg-transparent px-1 shadow-none focus-visible:ring-0 dark:bg-transparent"
+            />
+            <Button
+              type="submit"
+              size="icon-sm"
+              disabled={!text.trim() || sending}
+              aria-label={error ? 'Retry' : 'Ask Claude'}
+            >
+              {sending ? <Loader2 className="animate-spin" /> : error ? <RotateCw /> : <ArrowUp />}
+            </Button>
+          </div>
+          {error && (
+            <p role="alert" className="px-1 pb-1 text-xs text-destructive">
+              {error}
+            </p>
+          )}
         </form>
       ) : (
-        <Button
-          variant="outline"
-          size="sm"
-          className={cn('animate-rise gap-1.5 rounded-full shadow-sm', sent && 'text-muted-foreground')}
-          onClick={() => setOpen(true)}
-        >
-          <Sparkles className="text-claude" />
-          {sent ? 'Asked Claude' : 'Ask Claude about this'}
-        </Button>
+        <div className="flex items-center gap-1.5">
+          {askable && (
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={tooMany}
+              className={cn('animate-rise gap-1.5 rounded-full shadow-sm', sent && 'text-muted-foreground')}
+              onClick={() => setOpen(true)}
+            >
+              <Sparkles className="text-claude" />
+              {tooMany
+                ? `Select up to ${LIMITS.selectionItems} to ask`
+                : sent
+                  ? 'Asked Claude'
+                  : 'Ask Claude about this'}
+            </Button>
+          )}
+          {source && (
+            <Button
+              variant="outline"
+              size="sm"
+              className="animate-rise gap-1.5 rounded-full shadow-sm"
+              onClick={() => revealSegment(source, { open: true })}
+            >
+              <Quote /> Show source
+            </Button>
+          )}
+        </div>
       )}
     </div>
   )

@@ -1,8 +1,10 @@
 'use client'
 
 import { useRouter } from 'next/navigation'
-import { useState, type ChangeEvent, type FormEvent } from 'react'
-import { ArrowRight, FastForward, Loader2, Play, Video } from 'lucide-react'
+import { useState } from 'react'
+import { ArrowRight, FastForward, Loader2, LogOut, Play, Video } from 'lucide-react'
+import { normalizeMeetUrl } from '@openroom/shared'
+import { signOut } from '@/app/login/actions'
 import { Button } from '@/components/ui/button'
 import { Field, FieldGroup } from '@/components/ui/field'
 import { InputGroup, InputGroupAddon, InputGroupInput } from '@/components/ui/input-group'
@@ -10,15 +12,19 @@ import { createRoom } from '@/lib/use-room'
 import { MeetingList } from './meeting-list'
 import { BoardArt, Wordmark } from './brand'
 
-const MEET: RegExp = /meet\.google\.com\/[a-z]{3}-[a-z]{4}-[a-z]{3}/
 type Mode = 'meet' | 'demo' | 'fast'
 
-export function StartMeeting(): React.JSX.Element {
+export function StartMeeting() {
   return (
     <main className="min-h-dvh bg-paper px-4 pb-16 sm:px-8">
       <div className="mx-auto max-w-5xl">
-        <header className="flex h-24 items-center sm:h-28">
+        <header className="flex h-24 items-center justify-between sm:h-28">
           <Wordmark />
+          <form action={signOut}>
+            <Button type="submit" variant="ghost" size="sm" className="text-muted-foreground">
+              <LogOut /> Sign out
+            </Button>
+          </form>
         </header>
         <section className="workspace-card relative isolate overflow-hidden p-6 sm:p-10 md:p-12">
           <div className="canvas-dots absolute inset-y-0 right-0 -z-10 hidden w-1/2 mask-l-from-40% lg:block" />
@@ -35,28 +41,30 @@ export function StartMeeting(): React.JSX.Element {
   )
 }
 
-function LaunchControls(): React.JSX.Element {
-  const router: ReturnType<typeof useRouter> = useRouter()
-  const [url, setUrl]: [string, (value: string) => void] = useState('')
-  const [busy, setBusy]: [Mode | null, (mode: Mode | null) => void] = useState<Mode | null>(null)
-  const [error, setError]: [string, (message: string) => void] = useState('')
+function LaunchControls() {
+  const router = useRouter()
+  const [url, setUrl] = useState('')
+  const [busy, setBusy] = useState<Mode | null>(null)
+  const [error, setError] = useState('')
 
-  async function start(mode: Mode): Promise<void> {
+  async function start(mode: Mode) {
     if (busy) return
-    if (mode === 'meet' && !MEET.test(url)) {
+    // the same check the agent runs: with or without https://, exact host and code
+    const meetingUrl = normalizeMeetUrl(url)
+    if (mode === 'meet' && !meetingUrl) {
       setError('Paste a Google Meet link like meet.google.com/abc-defg-hij.')
       return
     }
     setBusy(mode)
     setError('')
     try {
-      const room: Awaited<ReturnType<typeof createRoom>> = await createRoom(
+      const room = await createRoom(
         mode === 'meet'
-          ? { source: 'recall', meetingUrl: url.trim(), title: 'Team meeting' }
+          ? { source: 'recall', meetingUrl: meetingUrl ?? undefined, title: 'Team meeting' }
           : { source: 'mock', title: 'Mobile checkout launch', speed: mode === 'fast' ? 3 : 1 },
       )
       router.push(room.url)
-    } catch (err: unknown) {
+    } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
       setBusy(null)
     }
@@ -65,7 +73,7 @@ function LaunchControls(): React.JSX.Element {
   return (
     <form
       className="mt-7 max-w-lg"
-      onSubmit={(event: FormEvent<HTMLFormElement>): void => {
+      onSubmit={event => {
         event.preventDefault()
         void start('meet')
       }}
@@ -86,7 +94,7 @@ function LaunchControls(): React.JSX.Element {
                 aria-invalid={!!error}
                 placeholder="meet.google.com/abc-defg-hij"
                 value={url}
-                onChange={(event: ChangeEvent<HTMLInputElement>): void => {
+                onChange={event => {
                   setUrl(event.target.value)
                   setError('')
                 }}
@@ -103,11 +111,11 @@ function LaunchControls(): React.JSX.Element {
           )}
         </Field>
         <div className="-ml-2 flex flex-wrap items-center gap-1">
-          <Button type="button" variant="ghost" disabled={!!busy} onClick={(): void => void start('demo')}>
+          <Button type="button" variant="ghost" disabled={!!busy} onClick={() => void start('demo')}>
             {busy === 'demo' ? <Loader2 className="animate-spin" /> : <Play data-icon="inline-start" />} Replay a demo
           </Button>
           <span className="h-4 border-l" />
-          <Button type="button" variant="ghost" disabled={!!busy} onClick={(): void => void start('fast')}>
+          <Button type="button" variant="ghost" disabled={!!busy} onClick={() => void start('fast')}>
             {busy === 'fast' ? <Loader2 className="animate-spin" /> : <FastForward data-icon="inline-start" />} 3× speed
           </Button>
         </div>

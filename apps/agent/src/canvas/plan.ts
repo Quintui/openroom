@@ -2,8 +2,9 @@ import { createShapeId, type TLShapeId } from '@tldraw/tlschema'
 import { DIAGRAM_NODE, type ActivityTarget, type Comparison, type DiagramNode, type Note, type Room } from '@openroom/shared'
 
 /**
- * Room → what should be on the whiteboard. Pure: no editor here, so it's easy
- * to reason about. claude.ts writes the plan onto the shared canvas.
+ * Room → what should be on the whiteboard. Pure: no editor, no canvas, so it's
+ * easy to reason about (and to test). claude.ts compares the plan with the
+ * canvas and writes only the difference.
  *
  * The board is a handful of frames, laid out in two columns:
  *
@@ -84,100 +85,102 @@ export const shapeIdFor = {
 }
 
 export function plan(room: Room, around: Surroundings = { obstacles: [], pinned: new Map() }): Plan {
-  const { board, notes, segments } = room
-  const segById = new Map(segments.map(s => [s.id, s]))
+  const { board, segments } = room
+  // a sticky someone deleted on the board is off the board for good (until they undo)
+  const notes = room.notes.filter(note => !note.dismissed)
+  const segById = new Map(segments.map(segment => [segment.id, segment]))
   const left: FramePlan[] = []
   const right: FramePlan[] = []
   const items: ItemPlan[] = []
 
   // ── stickies ────────────────────────────────────────────────────────────
-  const clustered = new Set(board.clusters.flatMap(c => c.columns.flatMap(col => col.noteIds)))
-  const loose = notes.filter(n => !clustered.has(n.id))
+  const clustered = new Set(board.clusters.flatMap(cluster => cluster.columns.flatMap(col => col.noteIds)))
+  const loose = notes.filter(note => !clustered.has(note.id))
 
   if (loose.length) {
     // one column per agenda topic, in meeting order; notes before the first topic go with it
     const topics = board.topics.length ? board.topics : [{ id: 'all', title: 'Notes', startMs: 0, gist: '' }]
-    const columns = topics.map(t => ({ key: t.id, label: t.title, notes: [] as Note[] }))
-    for (const n of loose) {
-      const at = segById.get(n.segmentId)?.startMs ?? 0
-      let i = 0
-      for (let k = 0; k < topics.length; k++) if (topics[k].startMs <= at) i = k
-      columns[i].notes.push(n)
+    const columns = topics.map(topic => ({ key: topic.id, label: topic.title, notes: [] as Note[] }))
+    for (const note of loose) {
+      const saidAt = segById.get(note.segmentId)?.startMs ?? 0
+      let column = 0
+      for (let k = 0; k < topics.length; k++) if (topics[k].startMs <= saidAt) column = k
+      columns[column].notes.push(note)
     }
     const frame = stickyFrame(
       'notes',
       'Notes',
       'black',
       'notes',
-      columns.filter(c => c.notes.length),
+      columns.filter(column => column.notes.length),
       items,
       segById,
     )
     left.push(frame)
   }
 
-  for (const c of board.clusters) {
-    const byId = new Map(notes.map(n => [n.id, n]))
-    const columns = c.columns.map((col, i) => ({
+  const noteById = new Map(notes.map(note => [note.id, note]))
+  for (const cluster of board.clusters) {
+    const columns = cluster.columns.map((col, i) => ({
       key: `${i}`,
       label: col.label,
-      notes: col.noteIds.map(id => byId.get(id)).filter((n): n is Note => !!n),
+      notes: col.noteIds.map(id => noteById.get(id)).filter((note): note is Note => !!note),
     }))
-    const frame = stickyFrame(`cluster:${c.id}`, c.title, 'blue', 'cluster', columns, items, segById)
-    frame.refs.push(c.id)
+    const frame = stickyFrame(`cluster:${cluster.id}`, cluster.title, 'blue', 'cluster', columns, items, segById)
+    frame.refs.push(cluster.id)
     left.push(frame)
   }
 
   // ── diagram ─────────────────────────────────────────────────────────────
-  const d = board.diagram
-  if (d.nodes.length) {
+  const diagram = board.diagram
+  if (diagram.nodes.length) {
     const id = sid('frame:diagram')
     right.push({
       key: 'diagram',
       id,
-      name: d.title || 'Diagram',
+      name: diagram.title || 'Diagram',
       color: 'black',
       x: 0,
       y: 0,
-      w: d.width + PAD * 2,
-      h: d.height + PAD * 2,
+      w: diagram.width + PAD * 2,
+      h: diagram.height + PAD * 2,
       target: 'diagram',
-      refs: d.nodes.map(n => n.id),
+      refs: diagram.nodes.map(node => node.id),
     })
-    for (const n of d.nodes) {
+    for (const node of diagram.nodes) {
       items.push({
         kind: 'geo',
-        id: shapeIdFor.node(n.id),
+        id: shapeIdFor.node(node.id),
         parent: id,
-        x: PAD + (n.x ?? 0),
-        y: PAD + (n.y ?? 0),
+        x: PAD + (node.x ?? 0),
+        y: PAD + (node.y ?? 0),
         w: DIAGRAM_NODE.w,
         h: DIAGRAM_NODE.h,
-        ...nodeStyle(n),
-        text: { lines: [{ text: n.label, bold: true }, ...(n.detail ? [{ text: n.detail }] : [])] },
-        ref: n.id,
-        segmentIds: n.segmentIds,
+        ...nodeStyle(node),
+        text: { lines: [{ text: node.label, bold: true }, ...(node.detail ? [{ text: node.detail }] : [])] },
+        ref: node.id,
+        segmentIds: node.segmentIds,
       })
     }
-    for (const e of d.edges) {
+    for (const edge of diagram.edges) {
       items.push({
         kind: 'arrow',
-        id: sid(`edge:${e.id}`),
+        id: sid(`edge:${edge.id}`),
         parent: id,
-        from: shapeIdFor.node(e.from),
-        to: shapeIdFor.node(e.to),
-        label: e.label,
-        ref: e.id,
+        from: shapeIdFor.node(edge.from),
+        to: shapeIdFor.node(edge.to),
+        label: edge.label,
+        ref: edge.id,
       })
     }
   }
 
   // ── comparisons ─────────────────────────────────────────────────────────
-  for (const c of board.comparisons) right.push(comparisonFrame(c, items))
+  for (const comparison of board.comparisons) right.push(comparisonFrame(comparison, items))
 
   // ── timeline ────────────────────────────────────────────────────────────
-  const ms = board.milestones
-  if (ms.length) {
+  const milestones = board.milestones
+  if (milestones.length) {
     const id = sid('frame:timeline')
     const W = 200
     const H = 92
@@ -189,15 +192,15 @@ export function plan(room: Room, around: Surroundings = { obstacles: [], pinned:
       color: 'black',
       x: 0,
       y: 0,
-      w: PAD * 2 + ms.length * STEP - 64,
+      w: PAD * 2 + milestones.length * STEP - 64,
       h: PAD * 2 + H,
       target: 'timeline',
-      refs: ms.map(m => m.id),
+      refs: milestones.map(milestone => milestone.id),
     })
-    ms.forEach((m, i) => {
+    milestones.forEach((milestone, i) => {
       items.push({
         kind: 'geo',
-        id: shapeIdFor.milestone(m.id),
+        id: shapeIdFor.milestone(milestone.id),
         parent: id,
         x: PAD + i * STEP,
         y: PAD,
@@ -207,18 +210,19 @@ export function plan(room: Room, around: Surroundings = { obstacles: [], pinned:
         color: 'black',
         fill: 'none',
         dash: 'solid',
-        text: { lines: [{ text: m.date, bold: true }, { text: m.text }, ...(m.owner ? [{ text: m.owner }] : [])] },
-        ref: m.id,
-        segmentIds: [m.segmentId],
+        text: { lines: [{ text: milestone.date, bold: true }, { text: milestone.text }, ...(milestone.owner ? [{ text: milestone.owner }] : [])] },
+        ref: milestone.id,
+        segmentIds: [milestone.segmentId],
       })
       if (i > 0) {
+        const previous = milestones[i - 1]
         items.push({
           kind: 'arrow',
-          id: sid(`ms-edge:${ms[i - 1].id}->${m.id}`),
+          id: sid(`ms-edge:${previous.id}->${milestone.id}`),
           parent: id,
-          from: shapeIdFor.milestone(ms[i - 1].id),
-          to: shapeIdFor.milestone(m.id),
-          ref: m.id,
+          from: shapeIdFor.milestone(previous.id),
+          to: shapeIdFor.milestone(milestone.id),
+          ref: milestone.id,
         })
       }
     })
@@ -226,29 +230,29 @@ export function plan(room: Room, around: Surroundings = { obstacles: [], pinned:
 
   // ── place the frames: two columns, flowing around what's already there ──
   const taken: Box[] = [...around.obstacles]
-  for (const f of [...left, ...right]) {
-    const at = around.pinned.get(f.id)
-    if (at) taken.push({ ...at, w: f.w, h: f.h })
+  for (const frame of [...left, ...right]) {
+    const at = around.pinned.get(frame.id)
+    if (at) taken.push({ ...at, w: frame.w, h: frame.h })
   }
   const stack = (frames: FramePlan[], x: number) => {
     let y = 0
-    for (const f of frames) {
-      const at = around.pinned.get(f.id)
+    for (const frame of frames) {
+      const at = around.pinned.get(frame.id)
       if (at) {
         // someone put it there: leave it, it's already in `taken`
-        f.x = at.x
-        f.y = at.y
+        frame.x = at.x
+        frame.y = at.y
         continue
       }
-      y = freeY(taken, x, y, f.w, f.h)
-      f.x = x
-      f.y = y
-      taken.push({ x, y, w: f.w, h: f.h })
-      y += f.h + FRAME_GAP
+      y = freeY(taken, x, y, frame.w, frame.h)
+      frame.x = x
+      frame.y = y
+      taken.push({ x, y, w: frame.w, h: frame.h })
+      y += frame.h + FRAME_GAP
     }
   }
   stack(left, 0)
-  const leftW = Math.max(0, ...left.filter(f => !around.pinned.has(f.id)).map(f => f.w))
+  const leftW = Math.max(0, ...left.filter(frame => !around.pinned.has(frame.id)).map(frame => frame.w))
   stack(right, left.length ? leftW + FRAME_GAP : 0)
 
   return { frames: [...left, ...right], items }
@@ -258,9 +262,9 @@ export function plan(room: Room, around: Surroundings = { obstacles: [], pinned:
 function freeY(taken: Box[], x: number, y: number, w: number, h: number) {
   const M = FRAME_GAP / 2
   for (let guard = 0; guard < 200; guard++) {
-    const hit = taken.filter(b => x < b.x + b.w + M && b.x < x + w + M && y < b.y + b.h + M && b.y < y + h + M)
+    const hit = taken.filter(box => x < box.x + box.w + M && box.x < x + w + M && y < box.y + box.h + M && box.y < y + h + M)
     if (!hit.length) return y
-    y = Math.max(...hit.map(b => b.y + b.h + M))
+    y = Math.max(...hit.map(box => box.y + box.h + M))
   }
   return y
 }
@@ -283,19 +287,19 @@ function stickyFrame(
     const sub = Math.max(1, Math.ceil(col.notes.length / MAX_ROWS))
     const w = sub * STICKY + (sub - 1) * GAP
     items.push({ kind: 'label', id: sid(`label:${key}:${col.key}`), parent: id, x, y: PAD - 6, w, text: col.label })
-    col.notes.forEach((n, i) => {
-      const r = i % MAX_ROWS
-      const c = Math.floor(i / MAX_ROWS)
-      rowsMax = Math.max(rowsMax, r + 1)
-      refs.push(n.id)
+    col.notes.forEach((note, i) => {
+      const row = i % MAX_ROWS
+      const subColumn = Math.floor(i / MAX_ROWS)
+      rowsMax = Math.max(rowsMax, row + 1)
+      refs.push(note.id)
       items.push({
         kind: 'sticky',
-        id: shapeIdFor.note(n.id),
+        id: shapeIdFor.note(note.id),
         parent: id,
-        x: x + c * (STICKY + GAP),
-        y: PAD + LABEL_H + r * (STICKY + GAP),
-        note: n,
-        speaker: segById.get(n.segmentId)?.speaker,
+        x: x + subColumn * (STICKY + GAP),
+        y: PAD + LABEL_H + row * (STICKY + GAP),
+        note,
+        speaker: segById.get(note.segmentId)?.speaker,
       })
     })
     x += w + (ci < columns.length - 1 ? COL_GAP : 0)
@@ -314,39 +318,41 @@ function stickyFrame(
   }
 }
 
-function comparisonFrame(c: Comparison, items: ItemPlan[]): FramePlan {
-  const id = sid(`frame:cmp:${c.id}`)
+function comparisonFrame(comparison: Comparison, items: ItemPlan[]): FramePlan {
+  const id = sid(`frame:cmp:${comparison.id}`)
   const CRIT = 150
   const OPT = 220
   const ROW = 64
   const G = 8
   const top = PAD
-  c.options.forEach((o, oi) => {
+  comparison.options.forEach((option, oi) => {
     items.push({
       kind: 'geo',
-      id: sid(`cmp:${c.id}:h:${oi}`),
+      id: sid(`cmp:${comparison.id}:h:${oi}`),
       parent: id,
       x: PAD + CRIT + G + oi * (OPT + G),
       y: top,
       w: OPT,
       h: ROW,
       geo: 'rectangle',
-      color: o.chosen ? 'green' : 'black',
-      fill: o.chosen ? 'semi' : 'none',
+      color: option.chosen ? 'green' : 'black',
+      fill: option.chosen ? 'semi' : 'none',
       dash: 'solid',
-      text: { lines: [{ text: o.chosen ? `✓ ${o.label}` : o.label, bold: true }] },
-      ref: c.id,
-      segmentIds: c.segmentIds,
+      text: { lines: [{ text: option.chosen ? `✓ ${option.label}` : option.label, bold: true }] },
+      ref: comparison.id,
+      segmentIds: comparison.segmentIds,
     })
   })
-  c.rows.forEach((r, ri) => {
+  comparison.rows.forEach((row, ri) => {
     const y = top + (ri + 1) * (ROW + G)
-    items.push({ kind: 'label', id: sid(`cmp:${c.id}:r:${ri}`), parent: id, x: PAD, y: y + 18, w: CRIT, text: r.criterion })
-    r.cells.forEach((cell, ci) => {
-      const chosen = c.options[ci]?.chosen
+    items.push({ kind: 'label', id: sid(`cmp:${comparison.id}:r:${ri}`), parent: id, x: PAD, y: y + 18, w: CRIT, text: row.criterion })
+    // one cell per option: set_comparison checks it, this keeps older saved boards inside the frame
+    comparison.options.forEach((option, ci) => {
+      const cell = row.cells[ci] ?? ''
+      const chosen = option.chosen
       items.push({
         kind: 'geo',
-        id: sid(`cmp:${c.id}:${ri}:${ci}`),
+        id: sid(`cmp:${comparison.id}:${ri}:${ci}`),
         parent: id,
         x: PAD + CRIT + G + ci * (OPT + G),
         y,
@@ -357,27 +363,27 @@ function comparisonFrame(c: Comparison, items: ItemPlan[]): FramePlan {
         fill: 'none',
         dash: 'solid',
         text: { lines: [{ text: cell }] },
-        ref: c.id,
-        segmentIds: c.segmentIds,
+        ref: comparison.id,
+        segmentIds: comparison.segmentIds,
       })
     })
   })
   return {
-    key: `cmp:${c.id}`,
+    key: `cmp:${comparison.id}`,
     id,
-    name: c.title,
+    name: comparison.title,
     color: 'black',
     x: 0,
     y: 0,
-    w: PAD * 2 + CRIT + c.options.length * (OPT + G),
-    h: PAD * 2 + (c.rows.length + 1) * (ROW + G) - G,
+    w: PAD * 2 + CRIT + comparison.options.length * (OPT + G),
+    h: PAD * 2 + (comparison.rows.length + 1) * (ROW + G) - G,
     target: 'comparison',
-    refs: [c.id],
+    refs: [comparison.id],
   }
 }
 
-function nodeStyle(n: DiagramNode): Pick<Extract<ItemPlan, { kind: 'geo' }>, 'geo' | 'color' | 'fill' | 'dash'> {
-  switch (n.kind) {
+function nodeStyle(node: DiagramNode): Pick<Extract<ItemPlan, { kind: 'geo' }>, 'geo' | 'color' | 'fill' | 'dash'> {
+  switch (node.kind) {
     case 'store':
       return { geo: 'oval', color: 'blue', fill: 'semi', dash: 'solid' }
     case 'person':

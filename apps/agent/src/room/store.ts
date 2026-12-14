@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events'
 import { randomUUID } from 'node:crypto'
 import {
   emptyBoard,
+  Room as RoomSchema,
   type Activity,
   type AgentStatus,
   type HelperState,
@@ -14,9 +15,26 @@ import {
 } from '@openroom/shared'
 import { boardOps, type BoardOpName, type OpResult } from './board-ops.ts'
 import { layoutDiagram } from './layout.ts'
-import { loadAll, remove, saveSoon } from './persist.ts'
+import type { Persist } from './persist.ts'
 
 const shortId = () => randomUUID().slice(0, 8)
+
+/**
+ * The meeting's status, owned here and nowhere else:
+ *
+ *   joining ──▶ listening ⇄ thinking ⇄ drawing
+ *      └────────────┴───────────┴─────────┴──▶ ended   (final)
+ *
+ * Anything may end a meeting; nothing brings an ended one back. A late tool
+ * call or a question typed after the end can't flip it to "Listening" again.
+ */
+const NEXT: Record<AgentStatus, readonly AgentStatus[]> = {
+  joining: ['listening', 'ended'],
+  listening: ['thinking', 'drawing', 'ended'],
+  thinking: ['listening', 'drawing', 'ended'],
+  drawing: ['listening', 'thinking', 'ended'],
+  ended: [],
+}
 
 /**
  * Rooms in memory, saved to disk on every change (room/persist.ts) and loaded
@@ -26,44 +44,53 @@ const shortId = () => randomUUID().slice(0, 8)
 class RoomStore {
   private rooms = new Map<string, Room>()
   private bus = new EventEmitter().setMaxListeners(0)
+  private persist?: Persist
 
-  /** Load saved meetings. One that was live when the server stopped can't resume: its bot is gone. */
-  load() {
-    for (const room of loadAll<Room>('rooms')) {
-      room.suggestions ??= []
+  /**
+   * Attach the disk and load saved meetings. Returns the ones that were live
+   * when the server stopped: the caller tries to pick their bots up again
+   * (mastra/boot.ts), and ends the ones it can't.
+   */
+  load(persist: Persist): Room[] {
+    this.persist = persist
+    const live: Room[] = []
+    for (const room of persist.loadAll('rooms', RoomSchema)) {
       room.helper = 'idle'
-      if (room.status !== 'ended') {
-        room.status = 'ended'
-        room.notice = 'Stopped when the server restarted'
-        this.save(room.id)
-      }
       this.rooms.set(room.id, room)
+      if (room.status !== 'ended') live.push(room)
     }
-    if (this.rooms.size) console.log(`[persist] loaded ${this.rooms.size} meetings`)
+    if (this.rooms.size) console.log(`[persist] loaded ${this.rooms.size} meetings from ${persist.dir}`)
+    return live
   }
 
   /** Every meeting, newest first. */
   list(): RoomSummary[] {
     return [...this.rooms.values()]
       .sort((a, b) => b.createdAt - a.createdAt)
-      .map(r => ({
-        id: r.id,
-        title: r.title,
-        source: r.source,
-        status: r.status,
-        createdAt: r.createdAt,
-        durationMs: r.segments.findLast(s => s.final)?.startMs ?? 0,
-        participants: r.participants,
-        topics: r.board.topics.map(t => t.title),
-        notes: r.notes.length,
-        decisions: r.notes.filter(n => n.kind === 'decision').length,
-        actions: r.notes.filter(n => n.kind === 'action').length,
-      }))
+      .map(r => {
+        const notes = r.notes.filter(n => !n.dismissed)
+        return {
+          id: r.id,
+          title: r.title,
+          source: r.source,
+          status: r.status,
+          createdAt: r.createdAt,
+          durationMs: r.segments.findLast(s => s.final)?.startMs ?? 0,
+          participants: r.participants,
+          topics: r.board.topics.map(t => t.title),
+          notes: notes.length,
+          decisions: notes.filter(n => n.kind === 'decision').length,
+          actions: notes.filter(n => n.kind === 'action').length,
+        }
+      })
   }
 
+  /** Tell open boards the meeting is gone (they close their stream), then forget it. */
   delete(id: string) {
+    this.bus.emit(id, { type: 'deleted' } satisfies RoomEvent)
+    this.bus.removeAllListeners(id)
     this.rooms.delete(id)
-    remove(id)
+    this.persist?.remove(id)
   }
 
   create(init: Pick<Room, 'title' | 'meetingUrl' | 'source' | 'agent'>): Room {
@@ -78,6 +105,7 @@ class RoomStore {
       activity: [],
       suggestions: [],
       helper: 'idle',
+      rev: 0,
       createdAt: Date.now(),
     }
     this.rooms.set(room.id, room)
@@ -122,8 +150,33 @@ class RoomStore {
     return full
   }
 
+  /** Someone deleted this sticky on the board: keep it out of prompts, counts and exports. */
+  dismissNote(roomId: string, noteId: string) {
+    const note = this.rooms.get(roomId)?.notes.find(n => n.id === noteId)
+    if (!note || note.dismissed) return
+    note.dismissed = true
+    this.emit(roomId, { type: 'note', note })
+  }
+
+  /** Someone undid deleting this sticky: it's back in prompts, counts and exports. */
+  restoreNote(roomId: string, noteId: string) {
+    const note = this.rooms.get(roomId)?.notes.find(n => n.id === noteId)
+    if (!note?.dismissed) return
+    note.dismissed = undefined
+    this.emit(roomId, { type: 'note', note })
+  }
+
+  /** Someone rewrote the sticky's text on the board: that's the note's text from now on. */
+  editNote(roomId: string, noteId: string, text: string) {
+    const note = this.rooms.get(roomId)?.notes.find(n => n.id === noteId)
+    const clean = text.trim()
+    if (!note || !clean || (note.editedText ?? note.text) === clean) return
+    note.editedText = clean === note.text ? undefined : clean
+    this.emit(roomId, { type: 'note', note })
+  }
+
   /**
-   * Run one board op (a tool call from the slow loop, or a scripted step),
+   * Run one board op (a tool call from the board agent, or a scripted step),
    * re-run the diagram layout if needed, broadcast, and log the activity.
    */
   async applyOp(roomId: string, name: BoardOpName, rawInput: unknown) {
@@ -132,7 +185,7 @@ class RoomStore {
     const input = def.input.parse(rawInput)
     const apply = def.apply as (room: Room, input: unknown, nowMs: number) => OpResult
     const result = apply(room, input, this.nowMs(room))
-    if (!result) return { ok: true, changed: false }
+    if (!result) return { ok: true, changed: false, text: 'Nothing changed: the board already shows that' }
 
     if (result.target === 'diagram') room.board.diagram = layoutDiagram(room.board.diagram)
     if (result.notes) for (const note of result.notes) this.emit(roomId, { type: 'note', note })
@@ -147,7 +200,8 @@ class RoomStore {
     }
     room.activity.push(activity)
     this.emit(roomId, { type: 'activity', activity })
-    return { ok: true, changed: true }
+    // the model sees what happened, in the words people see in the transcript
+    return { ok: true, changed: true, text: result.text }
   }
 
   /** Claude chiming in as a teammate (see agents/teammate.ts). */
@@ -160,29 +214,49 @@ class RoomStore {
   }
 
   setHelper(roomId: string, helper: HelperState) {
-    const room = this.require(roomId)
-    if (room.helper === helper) return
+    const room = this.rooms.get(roomId)
+    if (!room || room.helper === helper) return
     room.helper = helper
     this.emit(roomId, { type: 'helper', helper })
   }
 
-  setStatus(roomId: string, status: AgentStatus) {
-    const room = this.require(roomId)
-    if (room.status === status) return
+  /** Move the status along (see NEXT). Returns false when the move isn't allowed, e.g. out of `ended`. */
+  setStatus(roomId: string, status: AgentStatus): boolean {
+    const room = this.rooms.get(roomId)
+    if (!room) return false
+    if (room.status === status) return true
+    if (!NEXT[room.status].includes(status)) return false
     room.status = status
     this.emit(roomId, { type: 'status', status })
+    return true
   }
 
+  /** A run finished: back to listening, but only from thinking or drawing (never out of joining or ended). */
+  doneWorking(roomId: string) {
+    const status = this.rooms.get(roomId)?.status
+    if (status === 'thinking' || status === 'drawing') this.setStatus(roomId, 'listening')
+  }
+
+  /** Shown in the header in any status; undefined clears it. */
   setNotice(roomId: string, notice?: string) {
-    const room = this.require(roomId)
-    if (room.notice === notice) return
+    const room = this.rooms.get(roomId)
+    if (!room || room.notice === notice) return
     room.notice = notice
     this.emit(roomId, { type: 'notice', notice })
   }
 
+  /** The provider's id for this meeting's bot, so a restart can find it again. */
+  setBot(roomId: string, botId: string | undefined) {
+    const room = this.rooms.get(roomId)
+    if (!room || room.botId === botId) return
+    room.botId = botId
+    room.rev++
+    this.save(roomId)
+  }
+
   subscribe(roomId: string, listener: (event: RoomEvent) => void) {
     this.bus.on(roomId, listener)
-    return () => this.bus.off(roomId, listener)
+    return () => void this.bus.off(roomId, listener)
   }
 
   /** Meeting time "now": just after the newest final segment started. */
@@ -192,12 +266,14 @@ class RoomStore {
   }
 
   private emit(roomId: string, event: RoomEvent) {
+    const room = this.rooms.get(roomId)
+    if (room) room.rev++
     this.bus.emit(roomId, event)
     this.save(roomId)
   }
 
   private save(roomId: string) {
-    saveSoon('rooms', roomId, () => this.rooms.get(roomId))
+    this.persist?.saveSoon('rooms', roomId, () => this.rooms.get(roomId))
   }
 }
 

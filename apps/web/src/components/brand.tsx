@@ -1,6 +1,6 @@
 import { cn } from '@/lib/utils'
 
-export function Logo({ className }: { className?: string }): React.JSX.Element {
+export function Logo({ className }: { className?: string }) {
   return (
     <svg viewBox="0 0 32 32" className={cn('size-8 shrink-0 text-primary', className)} aria-hidden>
       <rect x="1" y="1" width="30" height="30" rx="9" fill="currentColor" />
@@ -11,7 +11,7 @@ export function Logo({ className }: { className?: string }): React.JSX.Element {
   )
 }
 
-export function Wordmark(): React.JSX.Element {
+export function Wordmark() {
   return (
     <span className="wordmark" translate="no">
       <Logo />
@@ -21,7 +21,7 @@ export function Wordmark(): React.JSX.Element {
 }
 
 /** A miniature paper board, shared by the entry screens. */
-export function BoardArt({ className }: { className?: string }): React.JSX.Element {
+export function BoardArt({ className }: { className?: string }) {
   return (
     <svg viewBox="0 0 360 260" className={cn('pointer-events-none text-primary', className)} aria-hidden>
       <defs>

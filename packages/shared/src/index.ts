@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { normalizeMeetUrl } from './meet.ts'
 
 /**
  * The contract between the agent server and the board.
@@ -6,17 +7,19 @@ import { z } from 'zod'
  * The agent never draws pixels. It keeps a small, typed model of the meeting and
  * the web app renders it:
  *
- *   notes     fast loop (every finished sentence): ideas, decisions, action
- *             items, open questions, key numbers. Each one is a sticky note.
- *   board     slow loop (every ~25 s or "Claude, …"): the current topic and the
- *             agenda so far, sticky clusters ("sort these by…"), a diagram,
- *             option comparisons, a timeline
+ *   notes        the highlighter (every finished sentence): ideas, decisions,
+ *                action items, open questions, key numbers. Each one is a sticky.
+ *   board        the board agent (every ~25 s or "Claude, …"): the current topic
+ *                and the agenda so far, sticky clusters ("sort these by…"), a
+ *                diagram, option comparisons, a timeline
+ *   activity     a log of what Claude changed, shown inline in the transcript
+ *   suggestions  what the teammate says: ideas, risks, looked-up facts and
+ *                answers, shown inline in the transcript
  *
- * The web app draws all of it on a tldraw whiteboard. People can move and edit
- * what Claude drew; the agent only owns the content, never the canvas.
- *   activity  a log of what Claude changed, shown inline in the transcript
- *   suggestions  what Claude says as a teammate: ideas, risks, looked-up
- *             facts and answers, shown inline in the transcript
+ * Claude draws all of it on a shared tldraw whiteboard (as a sync client on the
+ * agent server, see apps/agent/src/canvas). People can move and edit what
+ * Claude drew; when they delete or rewrite one of its stickies, the note is
+ * marked here too (dismissed / editedText) so prompts and exports follow.
  *
  * Everything keeps the id of the transcript segment it came from, so the board
  * can jump from any item back to the exact words.
@@ -35,7 +38,7 @@ export const TranscriptSegment = z.object({
 })
 export type TranscriptSegment = z.infer<typeof TranscriptSegment>
 
-// ── Notes (fast loop) ───────────────────────────────────────────────────────
+// ── Notes (the highlighter) ────────────────────────────────────────────────────
 
 /**
  * idea: a proposal, risk, concern or option someone put forward (brainstorm items)
@@ -61,11 +64,15 @@ export const Note = z.object({
   quote: z.string(),
   /** question: set when someone answered it later */
   answer: z.object({ text: z.string(), segmentId: z.string() }).optional(),
+  /** someone deleted this sticky on the board: leave it out of prompts and exports */
+  dismissed: z.boolean().optional(),
+  /** someone rewrote the sticky's text on the board: use it instead of `text` */
+  editedText: z.string().optional(),
   createdAt: z.number(),
 })
 export type Note = z.infer<typeof Note>
 
-// ── Board (slow loop) ───────────────────────────────────────────────────────
+// ── Board (the board agent) ────────────────────────────────────────────────────
 
 export const Topic = z.object({
   id: z.string(),
@@ -81,9 +88,6 @@ export type DiagramNodeKind = z.infer<typeof DiagramNodeKind>
 
 /** Diagram node size in board pixels (the server lays out, the board draws). */
 export const DIAGRAM_NODE = { w: 200, h: 84 } as const
-
-export const Point = z.object({ x: z.number(), y: z.number() })
-export type Point = z.infer<typeof Point>
 
 export const DiagramNode = z.object({
   id: z.string(),
@@ -103,10 +107,6 @@ export const DiagramEdge = z.object({
   from: z.string(),
   to: z.string(),
   label: z.string().optional(),
-  /** routed by the server: start, bends, end */
-  points: z.array(Point).optional(),
-  /** where the label goes, filled in by the server */
-  labelAt: Point.optional(),
 })
 export type DiagramEdge = z.infer<typeof DiagramEdge>
 
@@ -144,7 +144,7 @@ export type Milestone = z.infer<typeof Milestone>
 /**
  * Stickies Claude sorted on request ("Claude, sort these from easiest to
  * hardest"): a titled frame with labelled columns. A note sits in at most one
- * cluster; the rest stay in the default notes frame, grouped by kind.
+ * cluster; the rest stay in the default notes frame, grouped by topic.
  */
 export const Cluster = z.object({
   id: z.string(),
@@ -240,9 +240,20 @@ export const Room = z.object({
   source: MeetingSourceKind,
   /** live = Claude; scripted = a replayed agent run (mock meetings without an API key) */
   agent: z.enum(['live', 'scripted']),
+  /**
+   * joining → listening ⇄ thinking / drawing → ended. `ended` is final: the
+   * server's store refuses to leave it (apps/agent/src/room/store.ts).
+   */
   status: AgentStatus,
-  /** what the meeting bot is up to while it isn't in the call yet (e.g. Meet turned it away) */
+  /**
+   * One line for the header, in any status: why the bot isn't in yet (Meet
+   * turned it away), that Claude is having trouble, or why the meeting stopped.
+   */
   notice: z.string().optional(),
+  /** the meeting bot's id at the provider (Recall), so a restarted server can find it again */
+  botId: z.string().optional(),
+  /** bumped on every change; a canvas save records the room rev it was written with */
+  rev: z.number().default(0),
   participants: z.array(z.string()),
   segments: z.array(TranscriptSegment),
   notes: z.array(Note),
@@ -285,33 +296,60 @@ export type RoomEvent =
   | { type: 'status'; status: AgentStatus }
   | { type: 'notice'; notice?: string }
   | { type: 'participants'; participants: string[] }
+  /** the meeting was deleted; the stream closes right after this */
+  | { type: 'deleted' }
 
 // ── HTTP API ────────────────────────────────────────────────────────────────
 
-export const CreateRoomBody = z.object({
-  /** Google Meet URL. Optional for the mock source. */
-  meetingUrl: z.string().url().optional(),
-  source: MeetingSourceKind.default('mock'),
-  title: z.string().default('Untitled meeting'),
-  /** mock only: which script in apps/agent/scripts to replay */
-  script: z.string().optional(),
-  /** mock only: playback speed multiplier */
-  speed: z.number().positive().optional(),
-  /** mock only: force the scripted agent even when an API key is set */
-  agent: z.enum(['live', 'scripted']).optional(),
-})
+/** Limits on what people can send, so one request can't blow up a prompt or a file. */
+export const LIMITS = { title: 120, ask: 2000, selectionItem: 2000, selectionItems: 40 } as const
+
+/** A Google Meet link, with or without https:// (normalised to the canonical URL). */
+const MeetUrl = z
+  .string()
+  .max(300)
+  .transform((input, ctx) => {
+    const url = normalizeMeetUrl(input)
+    if (!url) {
+      ctx.addIssue({ code: 'custom', message: 'Not a Google Meet link (meet.google.com/abc-defg-hij)' })
+      return z.NEVER
+    }
+    return url
+  })
+
+export const CreateRoomBody = z
+  .object({
+    /** Google Meet URL. Required for a real call, ignored for the mock source. */
+    meetingUrl: MeetUrl.optional(),
+    source: MeetingSourceKind.default('mock'),
+    title: z.string().trim().max(LIMITS.title).default('Untitled meeting'),
+    /** mock only: which script in apps/agent/scripts to replay (a file name, never a path) */
+    script: z
+      .string()
+      .regex(/^[a-z0-9-]+$/, 'A script name: lowercase letters, digits and dashes')
+      .max(80)
+      .optional(),
+    /** mock only: playback speed multiplier */
+    speed: z.number().min(0.25).max(50).optional(),
+    /** mock only: force the scripted agent even when an API key is set */
+    agent: z.enum(['live', 'scripted']).optional(),
+  })
+  .refine(b => b.source === 'mock' || b.meetingUrl, {
+    message: 'A Google Meet link is required',
+    path: ['meetingUrl'],
+  })
 export type CreateRoomBody = z.infer<typeof CreateRoomBody>
 
 export const AskBody = z.object({
-  text: z.string().min(1),
-  from: z.string().default('Board'),
-  /** what the person selected on the whiteboard when they asked ("about this") */
-  selection: z.array(z.string()).max(40).optional(),
+  text: z.string().trim().min(1).max(LIMITS.ask),
+  from: z.string().trim().min(1).max(80).default('Board'),
+  /** what the person selected on the whiteboard when they asked ("about this"), as its current text */
+  selection: z.array(z.string().max(LIMITS.selectionItem)).max(LIMITS.selectionItems).optional(),
 })
 export type AskBody = z.infer<typeof AskBody>
 
 // ── team password and Meet links (see session.ts and meet.ts) ──────────────
 
-export * from './session'
-export * from './meet'
-export * from './format'
+export * from './session.ts'
+export * from './meet.ts'
+export * from './format.ts'

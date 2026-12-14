@@ -1,7 +1,7 @@
 'use client'
 
 import Link from 'next/link'
-import { useEffect, useState, type ChangeEvent, type Dispatch, type SetStateAction } from 'react'
+import { useEffect, useState } from 'react'
 import { Clock3, PanelsTopLeft, Search, Trash2 } from 'lucide-react'
 import type { RoomSummary } from '@openroom/shared'
 import { Badge } from '@/components/ui/badge'
@@ -9,22 +9,22 @@ import { Button } from '@/components/ui/button'
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty'
 import { InputGroup, InputGroupAddon, InputGroupInput } from '@/components/ui/input-group'
 import { Skeleton } from '@/components/ui/skeleton'
-import { AGENT_URL } from '@/lib/use-room'
+import { AGENT_URL, signInAgain } from '@/lib/use-room'
 import { duration } from '@/lib/format'
 import { People } from './people'
 
-type History = RoomSummary[] | null
+export function MeetingList() {
+  const [meetings, setMeetings] = useState<RoomSummary[] | null>(null)
+  const [query, setQuery] = useState('')
+  const [error, setError] = useState('')
 
-export function MeetingList(): React.JSX.Element {
-  const [meetings, setMeetings]: [History, Dispatch<SetStateAction<History>>] = useState<History>(null)
-  const [query, setQuery]: [string, (value: string) => void] = useState('')
-  const [error, setError]: [string, (value: string) => void] = useState('')
-
-  useEffect((): (() => void) => {
-    const controller: AbortController = new AbortController()
-    async function load(): Promise<void> {
+  useEffect(() => {
+    const controller = new AbortController()
+    async function load() {
       try {
-        const response: Response = await fetch(`${AGENT_URL}/rooms`, { signal: controller.signal })
+        const response = await fetch(`${AGENT_URL}/rooms`, { signal: controller.signal })
+        // signed out (the session expired): sign in and come back
+        if (response.status === 401) return signInAgain()
         if (!response.ok) throw new Error()
         setMeetings(await response.json())
       } catch {
@@ -32,25 +32,25 @@ export function MeetingList(): React.JSX.Element {
       }
     }
     void load()
-    return (): void => controller.abort()
+    return () => controller.abort()
   }, [])
 
-  async function remove(id: string): Promise<void> {
+  async function remove(id: string) {
     setError('')
     try {
-      const response: Response = await fetch(`${AGENT_URL}/rooms/${id}`, { method: 'DELETE' })
+      const response = await fetch(`${AGENT_URL}/rooms/${id}`, { method: 'DELETE' })
+      if (response.status === 401) return signInAgain()
       if (!response.ok) throw new Error()
-      setMeetings((rows: History): History => rows?.filter((row: RoomSummary): boolean => row.id !== id) ?? null)
+      setMeetings(rows => rows?.filter(row => row.id !== id) ?? null)
     } catch {
       setError('Couldn’t delete this meeting. Try again.')
     }
   }
 
-  const term: string = query.trim().toLowerCase()
-  const filtered: RoomSummary[] =
-    meetings?.filter((m: RoomSummary): boolean =>
-      [m.title, ...m.topics, ...m.participants].some((text: string): boolean => text.toLowerCase().includes(term)),
-    ) ?? []
+  const term = query.trim().toLowerCase()
+  const filtered =
+    meetings?.filter(m => [m.title, ...m.topics, ...m.participants].some(text => text.toLowerCase().includes(term))) ??
+    []
 
   return (
     <section className="mt-10">
@@ -68,7 +68,7 @@ export function MeetingList(): React.JSX.Element {
               aria-label="Search meetings"
               placeholder="Search meetings…"
               value={query}
-              onChange={(event: ChangeEvent<HTMLInputElement>): void => setQuery(event.target.value)}
+              onChange={event => setQuery(event.target.value)}
             />
           </InputGroup>
         )}
@@ -82,8 +82,8 @@ export function MeetingList(): React.JSX.Element {
       {meetings &&
         (filtered.length ? (
           <ul className="workspace-card divide-y overflow-hidden">
-            {filtered.map((m: RoomSummary): React.JSX.Element => (
-              <MeetingRow key={m.id} meeting={m} onDelete={(): void => void remove(m.id)} />
+            {filtered.map(m => (
+              <MeetingRow key={m.id} meeting={m} onDelete={() => void remove(m.id)} />
             ))}
           </ul>
         ) : (
@@ -102,15 +102,15 @@ export function MeetingList(): React.JSX.Element {
   )
 }
 
-function MeetingRow({ meeting: m, onDelete }: { meeting: RoomSummary; onDelete: () => void }): React.JSX.Element {
-  const [confirm, setConfirm]: [boolean, (value: boolean) => void] = useState(false)
-  const live: boolean = m.status !== 'ended'
-  const title: string = m.title === 'Team meeting' && m.topics[0] ? m.topics[0] : m.title
+function MeetingRow({ meeting: m, onDelete }: { meeting: RoomSummary; onDelete: () => void }) {
+  const [confirm, setConfirm] = useState(false)
+  const live = m.status !== 'ended'
+  const title = m.title === 'Team meeting' && m.topics[0] ? m.topics[0] : m.title
   const counts: string[] = []
   if (m.decisions) counts.push(`${m.decisions} decision${m.decisions === 1 ? '' : 's'}`)
   if (m.actions) counts.push(`${m.actions} action${m.actions === 1 ? '' : 's'}`)
   if (!counts.length) counts.push(`${m.notes} note${m.notes === 1 ? '' : 's'}`)
-  const topic: string | undefined = m.topics.find((name: string): boolean => name !== title)
+  const topic = m.topics.find(name => name !== title)
 
   return (
     <li className="relative hover:bg-paper">
@@ -162,8 +162,8 @@ function MeetingRow({ meeting: m, onDelete }: { meeting: RoomSummary; onDelete: 
           size={confirm ? 'xs' : 'icon-sm'}
           className="absolute top-1/2 right-2 -translate-y-1/2"
           aria-label={confirm ? 'Confirm deletion' : 'Delete meeting'}
-          onClick={(): void => (confirm ? onDelete() : setConfirm(true))}
-          onBlur={(): void => setConfirm(false)}
+          onClick={() => (confirm ? onDelete() : setConfirm(true))}
+          onBlur={() => setConfirm(false)}
         >
           {confirm ? 'Delete' : <Trash2 className="text-muted-foreground" />}
         </Button>
@@ -172,12 +172,11 @@ function MeetingRow({ meeting: m, onDelete }: { meeting: RoomSummary; onDelete: 
   )
 }
 
-function when(ms: number): string {
-  const d: Date = new Date(ms)
-  const time: string = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-  const day: (date: Date) => number = (date: Date): number =>
-    new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime()
-  const diff: number = Math.round((day(new Date()) - day(d)) / 86_400_000)
+function when(ms: number) {
+  const d = new Date(ms)
+  const time = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+  const day = (date: Date) => new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime()
+  const diff = Math.round((day(new Date()) - day(d)) / 86_400_000)
   if (diff === 0) return `Today, ${time}`
   if (diff === 1) return `Yesterday, ${time}`
   return d.toLocaleDateString([], { month: 'short', day: 'numeric', ...(diff > 300 ? { year: 'numeric' } : {}) })

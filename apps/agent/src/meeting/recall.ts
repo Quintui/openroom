@@ -1,5 +1,9 @@
-import { createHmac } from 'node:crypto'
-import type { MeetingCallbacks, MeetingSource } from './types.ts'
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
+import { z } from 'zod'
+import { normalizeMeetUrl } from '@openroom/shared'
+import { env } from '../env.ts'
+import { errorText, log } from '../log.ts'
+import { every, FETCH_TIMEOUT_MS, StartError, type MeetingCallbacks, type MeetingSource } from './types.ts'
 
 /**
  * Recall.ai (recall.ai): a hosted bot that joins Google Meet, Zoom or Teams and
@@ -20,125 +24,202 @@ import type { MeetingCallbacks, MeetingSource } from './types.ts'
  *
  * Transcript lines arrive at /hooks/recall/{room}?token=… on the web app (public),
  * which forwards them here: `transcript.partial_data` while someone is talking,
- * `transcript.data` once the sentence is final.
+ * `transcript.data` once the sentence is final. Every payload is parsed before
+ * it touches the room, and a final line delivered twice is only used once.
  */
 
-type Word = { text: string; start_timestamp?: { relative: number } | null }
-type Participant = { id: number; name: string | null }
-type TranscriptEvent = {
-  event: string
-  data?: { data?: { words?: Word[]; participant?: Participant } }
-}
-type StatusChange = { code: string; sub_code?: string | null }
+// What we read from Recall. Anything else in the payloads is ignored.
+const Word = z.object({ text: z.string(), start_timestamp: z.object({ relative: z.number() }).nullish() })
+const TranscriptEvent = z.object({
+  event: z.enum(['transcript.data', 'transcript.partial_data']),
+  data: z.object({
+    data: z.object({
+      words: z.array(Word),
+      participant: z.object({ id: z.number(), name: z.string().nullish() }).nullish(),
+    }),
+    bot: z.object({ id: z.string() }).nullish(),
+  }),
+})
+const Bot = z.object({
+  id: z.string(),
+  status_changes: z.array(z.object({ code: z.string(), sub_code: z.string().nullish() })).default([]),
+})
 
 const STATUS_MS = 3000
 /** Leave once everyone else has gone for this long (seconds). */
 const LEFT_ALONE_S = 120
+/** Status checks that may fail in a row before the room is told. */
+const FAILURES_BEFORE_NOTICE = 5
+/** Final lines remembered for de-duplication. */
+const SEEN_MAX = 2000
 
 /** The secret in a room's webhook URL, so only Recall (who we gave it to) can post lines. */
 export const recallToken = (roomId: string) =>
-  createHmac('sha256', process.env.RECALL_API_KEY ?? '').update(`openroom:${roomId}`).digest('hex').slice(0, 32)
+  createHmac('sha256', env.RECALL_API_KEY ?? '').update(`openroom:${roomId}`).digest('hex').slice(0, 32)
 
-export const recallConfigured = () => Boolean(process.env.RECALL_API_KEY)
+/** Compare a webhook's token in constant time. */
+export function recallTokenOk(roomId: string, token: string | undefined) {
+  if (!env.RECALL_API_KEY || !token) return false
+  const want = Buffer.from(recallToken(roomId))
+  const got = Buffer.from(token)
+  return got.length === want.length && timingSafeEqual(got, want)
+}
 
 export class RecallMeeting implements MeetingSource {
-  private base = `https://${process.env.RECALL_REGION || 'us-west-2'}.recall.ai/api/v1`
-  private key = process.env.RECALL_API_KEY ?? ''
-  private botId?: string
-  private statusPoll?: NodeJS.Timeout
+  private base = `https://${env.RECALL_REGION}.recall.ai/api/v1`
+  private meetingUrl: string
+  private stopPolling?: () => void
   private joined = false
   private ended = false
-  private finals = 0
+  private failures = 0
+  private seen = new Set<string>()
 
   constructor(
     private cb: MeetingCallbacks,
-    private meetingUrl: string,
+    meetingUrl: string,
     private roomId: string,
+    /** set when picking up a bot after a restart */
+    public botId?: string,
   ) {
-    if (!/^https:\/\/meet\.google\.com\/[a-z]{3}-[a-z]{4}-[a-z]{3}/i.test(meetingUrl)) {
-      throw new Error(`Not a Google Meet link: ${meetingUrl}`)
-    }
+    if (!env.RECALL_API_KEY) throw new StartError('Recall isn’t set up on the server (RECALL_API_KEY)', 503)
+    const url = normalizeMeetUrl(meetingUrl)
+    if (!url) throw new StartError('Not a Google Meet link')
+    this.meetingUrl = url
   }
 
   async start() {
-    const board = process.env.PUBLIC_BOARD_URL ?? 'http://localhost:3000'
-    const bot = await this.api('POST', '/bot/', {
-      meeting_url: this.meetingUrl,
-      bot_name: 'openroom',
-      recording_config: {
-        transcript: {
-          provider: {
-            deepgram_streaming: {
-              model: 'nova-3',
-              language: 'multi', // English and Russian, switching mid-sentence
-              interim_results: true, // words while someone is still talking
-              keyterm: ['Claude', 'openroom'], // so "Claude, …" isn't heard as "cloud"
+    let bot: z.infer<typeof Bot>
+    try {
+      bot = Bot.parse(
+        await this.api('POST', '/bot/', {
+          meeting_url: this.meetingUrl,
+          bot_name: 'openroom',
+          recording_config: {
+            transcript: {
+              provider: {
+                deepgram_streaming: {
+                  model: 'nova-3',
+                  language: 'multi', // English and Russian, switching mid-sentence
+                  interim_results: true, // words while someone is still talking
+                  keyterm: ['Claude', 'openroom'], // so "Claude, …" isn't heard as "cloud"
+                },
+              },
+              // one audio stream per person where Meet allows it: names come for free
+              diarization: { use_separate_streams_when_available: true },
             },
+            realtime_endpoints: [
+              {
+                type: 'webhook',
+                url: `${env.PUBLIC_BOARD_URL}/hooks/recall/${this.roomId}?token=${recallToken(this.roomId)}`,
+                events: ['transcript.data', 'transcript.partial_data'],
+              },
+            ],
           },
-          // one audio stream per person where Meet allows it: names come for free
-          diarization: { use_separate_streams_when_available: true },
-        },
-        realtime_endpoints: [
-          {
-            type: 'webhook',
-            url: `${board}/hooks/recall/${this.roomId}?token=${recallToken(this.roomId)}`,
-            events: ['transcript.data', 'transcript.partial_data'],
-          },
-        ],
-      },
-      automatic_leave: { everyone_left_timeout: { timeout: LEFT_ALONE_S } },
-    })
-    this.botId = String(bot.id)
+          automatic_leave: { everyone_left_timeout: { timeout: LEFT_ALONE_S } },
+        }),
+      )
+    } catch (err) {
+      log(this.roomId, 'recall', { event: 'start failed', error: errorText(err) })
+      throw new StartError('Recall refused the bot. Check the link and that the call has started.', 502)
+    }
+    this.botId = bot.id
+    log(this.roomId, 'recall', { event: 'bot created', botId: bot.id })
     this.cb.onNotice?.('Bot is on its way into the call')
-    this.statusPoll = setInterval(() => void this.pollStatus(), STATUS_MS)
+    this.stopPolling = every(STATUS_MS, () => this.pollStatus())
+  }
+
+  /** After a restart: the bot is still in the call; check it's alive, then follow it again. */
+  async resume() {
+    if (!this.botId) throw new Error('no bot to resume')
+    const bot = Bot.parse(await this.api('GET', `/bot/${this.botId}/`))
+    const code = bot.status_changes.at(-1)?.code
+    if (bot.id !== this.botId || code === 'done' || code === 'call_ended' || code === 'fatal') {
+      throw new Error(`the bot is no longer in the call (${code ?? 'unknown'})`)
+    }
+    this.joined = code === 'in_call_recording' || code === 'in_call_not_recording'
+    this.stopPolling = every(STATUS_MS, () => this.pollStatus())
+    log(this.roomId, 'recall', { event: 'resumed', botId: this.botId, status: code })
   }
 
   async postChat(text: string) {
     if (!this.botId) return
     await this.api('POST', `/bot/${this.botId}/send_chat_message/`, { to: 'everyone', message: text }).catch(err =>
-      console.warn('[recall] could not post in the meeting chat:', String(err)),
+      log(this.roomId, 'recall', { event: 'chat failed', error: errorText(err) }),
     )
   }
 
   async stop() {
     this.ended = true
-    clearInterval(this.statusPoll)
-    if (this.botId) await this.api('POST', `/bot/${this.botId}/leave_call/`).catch(() => {})
+    this.stopPolling?.()
+    if (this.botId) {
+      await this.api('POST', `/bot/${this.botId}/leave_call/`).catch(err =>
+        log(this.roomId, 'recall', { event: 'leave failed', error: errorText(err) }),
+      )
+    }
   }
 
-  /** A transcript event Recall posted to our webhook. */
-  handleEvent(event: TranscriptEvent) {
-    if (this.ended) return
-    const words = event.data?.data?.words ?? []
-    const who = event.data?.data?.participant
-    const speaker = who?.name?.trim() || 'Someone'
-    const live = `live:${who?.id ?? speaker}`
+  /** A transcript event Recall posted to our webhook. Returns false when it wasn't one we use. */
+  handleEvent(body: unknown) {
+    if (this.ended) return false
+    const parsed = TranscriptEvent.safeParse(body)
+    if (!parsed.success) {
+      log(this.roomId, 'recall', { event: 'webhook ignored', reason: 'unexpected payload', issues: parsed.error.issues.length })
+      return false
+    }
+    const { event, data } = parsed.data
+    if (data.bot?.id && this.botId && data.bot.id !== this.botId) {
+      log(this.roomId, 'recall', { event: 'webhook ignored', reason: 'another bot' })
+      return false
+    }
+    const { words, participant } = data.data
+    if (!words.length) return false
+    this.markJoined() // speech is coming in, so the bot is in the call
+
+    const speaker = participant?.name?.trim() || 'Someone'
+    const who = String(participant?.id ?? speaker)
     const text = words
       .map(w => w.text)
       .join(' ')
       .replace(/\s+([,.!?;:…])/g, '$1')
       .trim()
     const startMs = Math.round((words[0]?.start_timestamp?.relative ?? 0) * 1000)
-    this.markJoined()
+    const live = `live:${who}`
 
-    if (event.event === 'transcript.partial_data') {
+    if (event === 'transcript.partial_data') {
       // one grey line per speaker, rewritten as they talk
       this.cb.onSegment({ id: live, speaker, text, startMs, final: false })
-    } else if (event.event === 'transcript.data' && text) {
-      this.cb.onSegment({ id: live, speaker, text: '', startMs, final: false })
-      this.cb.onSegment({ id: `r${++this.finals}`, speaker, text, startMs, final: true })
+      return true
     }
+    if (!text) return false
+    // Recall retries deliveries: the same speaker, start and words is the same line.
+    // A revised line (different words) gets its own id.
+    const id = `r-${who}-${startMs}-${createHash('sha1').update(text).digest('hex').slice(0, 8)}`
+    if (this.seen.has(id)) return false
+    this.seen.add(id)
+    if (this.seen.size > SEEN_MAX) this.seen.delete(this.seen.values().next().value!)
+    this.cb.onSegment({ id: live, speaker, text: '', startMs, final: false })
+    this.cb.onSegment({ id, speaker, text, startMs, final: true })
+    return true
   }
 
   private async pollStatus() {
     if (this.ended || !this.botId) return
-    let bot: { status_changes?: StatusChange[] }
+    let bot: z.infer<typeof Bot>
     try {
-      bot = await this.api('GET', `/bot/${this.botId}/`)
-    } catch {
-      return // a blip: try again
+      bot = Bot.parse(await this.api('GET', `/bot/${this.botId}/`))
+    } catch (err) {
+      // a blip: try again; a long run of them is worth telling the room
+      if (++this.failures === FAILURES_BEFORE_NOTICE) {
+        log(this.roomId, 'recall', { event: 'status failing', error: errorText(err) })
+        this.cb.onNotice?.('Can’t reach Recall to check on the bot · still trying')
+      }
+      return
     }
-    const last = bot.status_changes?.at(-1)
+    if (this.ended) return // stopped while we waited
+    if (this.failures >= FAILURES_BEFORE_NOTICE) this.cb.onNotice?.(undefined)
+    this.failures = 0
+    if (bot.id !== this.botId) return
+    const last = bot.status_changes.at(-1)
     switch (last?.code) {
       case 'joining_call':
         this.cb.onNotice?.('Bot is joining the call')
@@ -151,6 +232,7 @@ export class RecallMeeting implements MeetingSource {
         this.markJoined()
         break
       case 'fatal':
+        log(this.roomId, 'recall', { event: 'bot failed', subCode: last.sub_code })
         this.cb.onNotice?.(`The bot couldn’t stay in the call${last.sub_code ? ` (${last.sub_code.replaceAll('_', ' ')})` : ''}`)
         this.finish()
         break
@@ -170,17 +252,19 @@ export class RecallMeeting implements MeetingSource {
   private finish() {
     if (this.ended) return
     this.ended = true
-    clearInterval(this.statusPoll)
+    this.stopPolling?.()
     this.cb.onEnded()
   }
 
-  private async api(method: string, path: string, body?: unknown) {
+  private async api(method: string, path: string, body?: unknown): Promise<unknown> {
     const res = await fetch(`${this.base}${path}`, {
       method,
-      headers: { 'Content-Type': 'application/json', Authorization: `Token ${this.key}` },
+      headers: { 'Content-Type': 'application/json', Authorization: `Token ${env.RECALL_API_KEY}` },
       body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     })
-    if (!res.ok) throw new Error(`Recall ${method} ${path}: ${res.status} ${await res.text()}`)
+    // the status only: Recall's error body can echo our request, webhook token included
+    if (!res.ok) throw new Error(`Recall ${method} ${path.replace(/\/bot\/[^/]+/, '/bot/…')}: ${res.status}`)
     const text = await res.text()
     return text ? JSON.parse(text) : {}
   }

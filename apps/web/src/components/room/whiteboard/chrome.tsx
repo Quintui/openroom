@@ -12,10 +12,11 @@ import {
   MousePointer2,
   Pencil,
   Plus,
+  Redo2,
   StickyNote,
   Type,
+  Undo2,
 } from 'lucide-react'
-import type { Room } from '@openroom/shared'
 import { Button } from '@/components/ui/button'
 import { Empty, EmptyHeader, EmptyTitle, EmptyDescription } from '@/components/ui/empty'
 import { Kbd } from '@/components/ui/kbd'
@@ -25,23 +26,27 @@ import { cn } from '@/lib/utils'
 import { useFocus } from '../focus'
 import { CLAUDE, fitAll } from './whiteboard'
 
-type ChromeProps = { editor: Editor; room: Room; empty: boolean; onAsk: () => void }
+type ChromeProps = {
+  editor: Editor
+  ended: boolean
+  empty: boolean
+  /** set while Claude takes questions (live meeting, not a replay) */
+  onAsk?: () => void
+}
 
-export function BoardChrome({ editor, room, empty, onAsk }: ChromeProps): React.JSX.Element {
-  const ended: boolean = room.status === 'ended'
+export function BoardChrome({ editor, ended, empty, onAsk }: ChromeProps) {
   return (
     <>
       {empty && <EmptyHint ended={ended} />}
       <div className="pointer-events-none absolute inset-x-3 bottom-12 z-10 flex flex-wrap @min-[890px]:bottom-4 items-center justify-center gap-2 @min-[760px]:gap-5">
         <Camera editor={editor} ended={ended} />
-        <Tools editor={editor} onAsk={ended ? undefined : onAsk} />
+        <Tools editor={editor} onAsk={onAsk} />
       </div>
     </>
   )
 }
 
-type DrawingTool = { id: string; icon: typeof Hand; label: string; kbd: string }
-const TOOLS: readonly DrawingTool[] = [
+const TOOLS = [
   { id: 'select', icon: MousePointer2, label: 'Select', kbd: 'V' },
   { id: 'hand', icon: Hand, label: 'Pan', kbd: 'H' },
   { id: 'note', icon: StickyNote, label: 'Sticky note', kbd: 'N' },
@@ -51,11 +56,16 @@ const TOOLS: readonly DrawingTool[] = [
   { id: 'eraser', icon: Eraser, label: 'Eraser', kbd: 'E' },
 ] as const
 
-function Tools({ editor, onAsk }: { editor: Editor; onAsk?: () => void }): React.JSX.Element {
-  const current: string = useValue('tool', () => editor.getCurrentToolId(), [editor])
+const isMac = () => /Mac|iPhone|iPad/.test(navigator.platform)
+
+function Tools({ editor, onAsk }: { editor: Editor; onAsk?: () => void }) {
+  const current = useValue('tool', () => editor.getCurrentToolId(), [editor])
+  const canUndo = useValue('can undo', () => editor.getCanUndo(), [editor])
+  const canRedo = useValue('can redo', () => editor.getCanRedo(), [editor])
+  const mod = isMac() ? '⌘' : 'Ctrl'
   return (
     <div className="board-dock max-w-full overflow-x-auto">
-      {TOOLS.map((t: DrawingTool): React.JSX.Element => (
+      {TOOLS.map(t => (
         <Tooltip key={t.id}>
           <TooltipTrigger asChild>
             <Button
@@ -73,6 +83,27 @@ function Tools({ editor, onAsk }: { editor: Editor; onAsk?: () => void }): React
           </TooltipContent>
         </Tooltip>
       ))}
+      <Separator orientation="vertical" className="mx-1" />
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Button variant="ghost" size="icon" aria-label="Undo" disabled={!canUndo} onClick={() => editor.undo()}>
+            <Undo2 />
+          </Button>
+        </TooltipTrigger>
+        <TooltipContent side="top" className="flex items-center gap-2">
+          Undo <Kbd>{mod} Z</Kbd>
+        </TooltipContent>
+      </Tooltip>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Button variant="ghost" size="icon" aria-label="Redo" disabled={!canRedo} onClick={() => editor.redo()}>
+            <Redo2 />
+          </Button>
+        </TooltipTrigger>
+        <TooltipContent side="top" className="flex items-center gap-2">
+          Redo <Kbd>{mod} ⇧ Z</Kbd>
+        </TooltipContent>
+      </Tooltip>
       {onAsk && (
         <>
           <Separator orientation="vertical" className="mx-1" />
@@ -86,12 +117,10 @@ function Tools({ editor, onAsk }: { editor: Editor; onAsk?: () => void }): React
   )
 }
 
-function Camera({ editor, ended }: { editor: Editor; ended: boolean }): React.JSX.Element {
-  const zoom: number = useValue('zoom', () => Math.round(editor.getZoomLevel() * 100), [editor])
-  const { resumeFollow }: ReturnType<typeof useFocus> = useFocus()
-  const follow: boolean = useValue('following Claude', () => editor.getInstanceState().followingUserId === CLAUDE, [
-    editor,
-  ])
+function Camera({ editor, ended }: { editor: Editor; ended: boolean }) {
+  const zoom = useValue('zoom', () => Math.round(editor.getZoomLevel() * 100), [editor])
+  const { setFollow } = useFocus()
+  const follow = useValue('following Claude', () => editor.getInstanceState().followingUserId === CLAUDE, [editor])
 
   return (
     <div className="board-dock">
@@ -137,9 +166,10 @@ function Camera({ editor, ended }: { editor: Editor; ended: boolean }): React.JS
               aria-label={follow ? 'Stop following Claude' : 'Follow Claude'}
               aria-pressed={follow}
               onClick={() => {
-                if (follow) return editor.stopFollowingUser()
-                resumeFollow()
-                editor.startFollowingUser(CLAUDE)
+                // turning it off by hand sticks until it's turned back on
+                setFollow(!follow)
+                if (follow) editor.stopFollowingUser()
+                else editor.startFollowingUser(CLAUDE)
               }}
               className={cn(
                 'gap-1.5',
@@ -161,7 +191,7 @@ function Camera({ editor, ended }: { editor: Editor; ended: boolean }): React.JS
   )
 }
 
-function EmptyHint({ ended }: { ended: boolean }): React.JSX.Element {
+function EmptyHint({ ended }: { ended: boolean }) {
   return (
     <Empty className="pointer-events-none absolute inset-0 pb-28">
       <EmptyHeader>

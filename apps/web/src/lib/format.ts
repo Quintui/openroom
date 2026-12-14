@@ -1,4 +1,4 @@
-import type { Note, Room, TranscriptSegment } from '@openroom/shared'
+import { ownerDue, type Note, type Room, type TranscriptSegment } from '@openroom/shared'
 
 /** 83_000 → "1:23" */
 export function clock(ms: number) {
@@ -29,18 +29,6 @@ export const meetingNow = (segments: TranscriptSegment[]) => {
   return last ? last.startMs + 1 : 0
 }
 
-/** Consecutive segments by one speaker, shown as one turn. */
-export type Turn = { id: string; speaker: string; startMs: number; segments: TranscriptSegment[] }
-export function toTurns(segments: TranscriptSegment[]): Turn[] {
-  const turns: Turn[] = []
-  for (const s of segments) {
-    const last = turns.at(-1)
-    if (last && last.speaker === s.speaker) last.segments.push(s)
-    else turns.push({ id: s.id, speaker: s.speaker, startMs: s.startMs, segments: [s] })
-  }
-  return turns
-}
-
 export const NOTE_LABEL: Record<Note['kind'], string> = {
   idea: 'Idea',
   decision: 'Decision',
@@ -49,31 +37,43 @@ export const NOTE_LABEL: Record<Note['kind'], string> = {
   number: 'Number',
 }
 
+/** Notes still on the board: a sticky someone deleted is gone from Notes, counts and the export too. */
+export const liveNotes = (notes: Note[]) => notes.filter(n => !n.dismissed)
+
+/** A note's text as the board shows it (someone may have rewritten the sticky). */
+export const noteText = (n: Note) => n.editedText ?? n.text
+
+/** "Ship the beta · Marcus · Friday": the same line on stickies, in Notes and in the export. */
+export const noteLine = (n: Note) => [noteText(n), ownerDue(n.owner, n.due)].filter(Boolean).join(' · ')
+
 /** The whole board as Markdown: paste it into Notion, Slack or an email after the call. */
 export function toMarkdown(room: Room) {
-  const { board, notes } = room
+  const { board } = room
+  const notes = liveNotes(room.notes)
   const by = (k: Note['kind']) => notes.filter(n => n.kind === k)
   const lines = [`# ${room.title}`, '']
   if (board.topics.length) {
     lines.push('## Agenda', ...board.topics.map(t => `- **${t.title}**: ${t.gist}`), '')
   }
+  const byId = new Map(notes.map(n => [n.id, n]))
   for (const c of board.clusters) {
-    const text = (id: string) => notes.find(n => n.id === id)?.text ?? ''
-    lines.push(`## ${c.title}`, ...c.columns.flatMap(col => [`- **${col.label}**`, ...col.noteIds.map(id => `  - ${text(id)}`)]), '')
+    const items = (ids: string[]) => ids.flatMap(id => (byId.has(id) ? [`  - ${noteText(byId.get(id)!)}`] : []))
+    lines.push(`## ${c.title}`, ...c.columns.flatMap(col => [`- **${col.label}**`, ...items(col.noteIds)]), '')
   }
   const clustered = new Set(board.clusters.flatMap(c => c.columns.flatMap(col => col.noteIds)))
   const loose = by('idea').filter(n => !clustered.has(n.id))
-  if (loose.length) lines.push('## Ideas', ...loose.map(n => `- ${n.text}`), '')
-  if (by('decision').length) lines.push('## Decisions', ...by('decision').map(n => `- ${n.text}`), '')
+  if (loose.length) lines.push('## Ideas', ...loose.map(n => `- ${noteText(n)}`), '')
+  if (by('decision').length) lines.push('## Decisions', ...by('decision').map(n => `- ${noteText(n)}`), '')
   if (by('action').length) {
-    lines.push(
-      '## Action items',
-      ...by('action').map(n => `- [ ] ${n.text}${n.owner ? ` (${n.owner}${n.due ? `, ${n.due}` : ''})` : ''}`),
-      '',
-    )
+    const who = (n: Note) => ownerDue(n.owner, n.due)
+    lines.push('## Action items', ...by('action').map(n => `- [ ] ${noteText(n)}${who(n) ? ` (${who(n)})` : ''}`), '')
   }
   if (by('question').length) {
-    lines.push('## Questions', ...by('question').map(n => `- ${n.text}${n.answer ? ` → ${n.answer.text}` : ' (open)'}`), '')
+    lines.push(
+      '## Questions',
+      ...by('question').map(n => `- ${noteText(n)}${n.answer ? ` → ${n.answer.text}` : ' (open)'}`),
+      '',
+    )
   }
   for (const c of board.comparisons) {
     lines.push(`## ${c.title}`, '', `| | ${c.options.map(o => (o.chosen ? `**${o.label}** ✓` : o.label)).join(' | ')} |`)
@@ -84,6 +84,6 @@ export function toMarkdown(room: Room) {
   if (board.milestones.length) {
     lines.push('## Timeline', ...board.milestones.map(m => `- **${m.date}**: ${m.text}${m.owner ? ` (${m.owner})` : ''}`), '')
   }
-  if (by('number').length) lines.push('## Key numbers', ...by('number').map(n => `- **${n.value}** ${n.text}`), '')
+  if (by('number').length) lines.push('## Key numbers', ...by('number').map(n => `- **${n.value}** ${noteText(n)}`), '')
   return lines.join('\n')
 }

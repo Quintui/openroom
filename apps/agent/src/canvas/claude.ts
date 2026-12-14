@@ -1,616 +1,414 @@
-import { atom, transact } from '@tldraw/state'
-import { Store } from '@tldraw/store'
-import { TLSyncClient, type TLPersistentClientSocket, type TLSocketRoom } from '@tldraw/sync-core'
-import {
-  createBindingId,
-  createTLSchema,
-  createUserId,
-  InstancePresenceRecordType,
-  type TLBinding,
-  type TLInstancePresence,
-  type TLPageId,
-  type TLParentId,
-  type TLRecord,
-  type TLShape,
-  type TLShapeId,
-} from '@tldraw/tlschema'
+import { transact } from '@tldraw/state'
+import type { TLSocketRoom } from '@tldraw/sync-core'
+import { TLDOCUMENT_ID, type TLBinding, type TLPageId, type TLParentId, type TLRecord, type TLShape, type TLShapeId } from '@tldraw/tlschema'
 import { getIndexAbove, type IndexKey } from '@tldraw/utils'
 import type { AgentStatus, Room } from '@openroom/shared'
-import { plan, STICKY, type FramePlan, type ItemPlan, type Plan, type Surroundings } from './plan.ts'
-import { arrowProps, describe } from './shapes.ts'
+import { rooms } from '../room/store.ts'
+import { Animator, FADE, FLY, GLIDE } from './animate.ts'
+import { EchoFilter } from './echo.ts'
+import { claudeMeta, isClaudes, PeoplesChoices } from './ownership.ts'
+import { PeopleEdits, type NoteFeedback } from './people.ts'
+import { plan, STICKY, type Box, type FramePlan, type ItemPlan, type Plan, type Surroundings } from './plan.ts'
+import { ClaudePresence } from './presence.ts'
+import { CanvasSession, type CanvasConnection } from './session.ts'
+import { arrowBinding, arrowShape, arrowSpec, createShape, frameShape, ownedKey, rewriteShape, specFor, type Placement } from './shapes.ts'
+
+export { schema, type CanvasConnection } from './session.ts'
+export type { NoteFeedback } from './people.ts'
 
 /**
  * Claude, as just another collaborator on the shared tldraw canvas.
  *
- * It joins the room the same way a browser does (a TLSyncClient with its own
- * store and presence), only over an in-process socket instead of a WebSocket.
- * Everyone sees its cursor and name, what it has selected, and a "thinking…"
- * bubble; they can follow it like any other person ("Follow Claude").
+ * It joins the room the same way a browser does: a real sync client
+ * (TLSyncClient) with its own copy of the document and its own presence, only
+ * over an in-process socket (loopback.ts) instead of a WebSocket. Everyone sees
+ * its cursor and name, what it has selected, and a "thinking…" bubble, and
+ * can follow it like any other person.
  *
  * What it draws comes from the room: plan(room) says what should be on the
- * board, and Claude writes the difference as ordinary shapes. Claude owns the
- * content, people own the canvas:
+ * board, and Claude writes only the difference, as ordinary shapes. Claude owns
+ * the content, people own the canvas:
  *
  *   - new shapes fade in, moved ones glide (a sticky Claude sorts flies there)
  *   - a shape someone dragged stays where they put it, unless Claude explicitly
  *     moves it into another frame
- *   - text someone edited stays until Claude changes that item
- *   - a shape someone deleted stays deleted
- *   - people's own drawings are never touched
+ *   - a sticky someone rewrote keeps their text, and the room's note follows it
+ *   - a shape someone deleted stays deleted (a sticky takes its note with it);
+ *     undo brings it back
+ *   - people's own drawings, and their copies of Claude's shapes, are never touched
  */
-
-// TLSyncClient paces its pushes with requestAnimationFrame, which Node doesn't have
-const g = globalThis as Record<string, unknown>
-g.requestAnimationFrame ??= (cb: (t: number) => void) => setTimeout(() => cb(performance.now()), 16)
-g.cancelAnimationFrame ??= (id: ReturnType<typeof setTimeout>) => clearTimeout(id)
 
 const PAGE = 'page:page' as TLPageId
-const COLOR = '#d97757'
-/** Claude's "screen": what a follower's camera frames */
-const SCREEN = { w: 1440, h: 860 }
-
-const ease = {
-  out: (t: number) => 1 - (1 - t) ** 3,
-  inOut: (t: number) => (t < 0.5 ? 4 * t ** 3 : 1 - (-2 * t + 2) ** 3 / 2),
-}
-const FADE = { ms: 320, ease: ease.out }
-const GLIDE = { ms: 520, ease: ease.inOut }
-const FLY = { ms: 900, ease: ease.inOut }
-/** how long an echo of Claude's own write can take to come back from the sync server */
-const ECHO_MS = 3000
-
-type Anim = {
-  start: number
-  ms: number
-  ease: (t: number) => number
-  from: Record<string, number>
-  to: Record<string, number>
-}
-
-type Box = { x: number; y: number; w: number; h: number }
-
-export const schema = createTLSchema()
-
-/**
- * A person's shape's page box, from its props (there's no editor on the server
- * to measure text). Freehand strokes and arrows are skipped: people draw over
- * the board all the time, and those shouldn't push Claude's frames around.
- */
-function roughBounds(s: TLShape): Box | null {
-  const p = s.props as { w?: number; h?: number; growY?: number; scale?: number }
-  const k = p.scale ?? 1
-  switch (s.type) {
-    case 'note':
-      return { x: s.x, y: s.y, w: STICKY * k, h: (STICKY + (p.growY ?? 0)) * k }
-    case 'text':
-      return { x: s.x, y: s.y, w: (p.w ?? 200) * k, h: 60 * k }
-    case 'geo':
-    case 'frame':
-    case 'image':
-    case 'video':
-    case 'embed':
-    case 'bookmark':
-      return p.w && p.h ? { x: s.x, y: s.y, w: p.w, h: p.h + (p.growY ?? 0) } : null
-    default:
-      return null
-  }
-}
 
 export class ClaudeOnCanvas {
-  readonly store = new Store<TLRecord, any>({ schema, props: { defaultName: '' } })
-  private client: TLSyncClient<TLRecord>
+  private session: CanvasSession
   private loaded = false
-  private pending: Room | null = null
+  /** the room Claude draws (the room store updates it in place) */
+  private room: Room | null = null
 
   // what Claude wrote, to tell its changes from people's
+  /** per shape: the props Claude last wrote */
   private written = new Map<TLShapeId, string>()
+  /** per shape: where Claude last put it */
   private placed = new Map<TLShapeId, string>()
-  /**
-   * Where Claude has put each shape recently, mid-animation frames included. The
-   * sync server echoes Claude's own writes back a beat late (while it rebases),
-   * so an update that matches any of these is Claude's, not someone's drag.
-   */
-  private ours = new Map<TLShapeId, { parent: string; x: number; y: number; t: number }[]>()
-  private pinned = new Set<TLShapeId>()
-  private dismissed = new Set<TLShapeId>()
-  private anims = new Map<TLShapeId, Anim>()
-  private animTimer: ReturnType<typeof setInterval> | null = null
+  private echoes = new EchoFilter()
+  private choices = new PeoplesChoices()
+  private animator: Animator
+  private people: PeopleEdits
+  private presence = new ClaudePresence()
+  private closed = false
 
-  // presence
-  private presence = atom<TLInstancePresence | null>('claude presence', null)
-  private cursor = { x: 0, y: 0 }
-  private cursorGoal = { x: 0, y: 0 }
-  private camera = { x: 0, y: 0, z: 1 }
-  private chat = ''
-  private selected: TLShapeId[] = []
-  private clearSelection: ReturnType<typeof setTimeout> | null = null
-  private presenceTimer: ReturnType<typeof setInterval>
-  private lastPresence = 0
-
-  constructor(socketRoom: TLSocketRoom<TLRecord>) {
-    this.client = new TLSyncClient({
-      store: this.store as any,
-      socket: loopback(socketRoom, `claude-${Math.random().toString(36).slice(2)}`),
-      presence: this.presence,
-      presenceMode: atom('presence mode', 'full' as const),
-      onLoad: () => {
-        this.loaded = true
-        if (this.pending) this.render(this.pending)
-      },
-      onSyncError: reason => console.error('[canvas] Claude lost the room:', reason),
-    })
-
-    // what people did to Claude's shapes
-    this.store.listen(
-      ({ changes }) => {
-        for (const [, after] of Object.values(changes.updated)) {
-          if (after.typeName !== 'shape') continue
-          const s = after as TLShape
-          if (!s.meta.or || s.type === 'arrow') continue
-          if (this.isOurs(s)) continue
-          // someone dragged it: leave it there
-          this.anims.delete(s.id)
-          this.pinned.add(s.id)
-          this.remember(s)
-        }
-        for (const rec of Object.values(changes.removed)) {
-          if (rec.typeName !== 'shape' || !(rec as TLShape).meta.or || this.store.has(rec.id)) continue
-          this.anims.delete(rec.id as TLShapeId)
-          this.dismissed.add(rec.id as TLShapeId)
-        }
-      },
-      { source: 'remote', scope: 'document' },
+  constructor(socketRoom: TLSocketRoom<TLRecord>, feedback: NoteFeedback = rooms) {
+    this.animator = new Animator(
+      id => this.shape(id),
+      shapes => transact(() => this.put(shapes)),
     )
-
-    this.presenceTimer = setInterval(() => this.tickPresence(), 33)
+    const canvas = {
+      room: () => this.room,
+      shape: (id: TLShapeId) => this.shape(id),
+      has: (id: TLShapeId) => this.store.has(id),
+      put: (shapes: TLShape[]) => this.put(shapes),
+    }
+    this.people = new PeopleEdits(canvas, this.echoes, this.choices, this.animator, feedback)
+    // join the canvas as a sync client; people's changes come back through it
+    this.session = new CanvasSession(socketRoom, this.presence.record, {
+      joined: fresh => this.joined(fresh),
+      lost: () => this.lost(),
+      remoteChanges: changes => {
+        if (this.closed) return
+        this.people.changed(changes)
+        this.saveChoices()
+      },
+    })
   }
 
-  /** Draw the room's current state. Cheap to call often. */
+  // ── public ────────────────────────────────────────────────────────────────
+
+  /** Draw the room's current state: plan it, write the difference. Cheap to call often. */
   render(room: Room) {
-    if (!this.loaded) {
-      this.pending = room
-      return
-    }
-    this.pending = null
+    this.room = room
+    if (this.closed || !this.loaded) return
     try {
-      const p = plan(room, this.surroundings())
-      const changed = this.apply(p)
-      if (changed.length) this.lookAt(p, changed)
+      const board = plan(room, this.surroundings())
+      const changed = transact(() => {
+        const ids = this.write(board)
+        this.saveChoices()
+        return ids
+      })
+      if (changed.length) this.lookAt(board, changed)
     } catch (err) {
       // a bad write shouldn't take the meeting down with it
       console.error('[canvas] Claude could not update the board:', err)
     }
   }
 
+  /** Show what Claude is doing ("thinking…", "drawing…") next to its cursor. */
   setStatus(status: AgentStatus) {
-    this.chat = status === 'thinking' ? 'thinking…' : status === 'drawing' ? 'drawing…' : ''
+    this.presence.setStatus(status)
   }
 
+  /** Is Claude connected to the canvas? */
+  get connection(): CanvasConnection {
+    return this.session.connection
+  }
+
+  onConnectionChange(listener: (state: CanvasConnection) => void) {
+    return this.session.onConnectionChange(listener)
+  }
+
+  /**
+   * Leave the canvas for good (the meeting ended, or was deleted). Stops the
+   * presence timer, animations and listeners, reports any sticky edit still
+   * settling, then hangs up the loopback socket so Claude's cursor leaves the
+   * board. Safe to call more than once.
+   */
   close() {
-    clearInterval(this.presenceTimer)
-    if (this.animTimer) clearInterval(this.animTimer)
-    this.client.close()
+    if (this.closed) return
+    this.closed = true
+    this.people.flush()
+    this.presence.close()
+    // finish what's mid-flight, so nothing is left half faded in
+    if (this.loaded) this.animator.finish()
+    else this.animator.stopAll()
+    this.session.close()
+  }
+
+  private joined(fresh: boolean) {
+    // the first time in, read what people did in earlier sessions; after a fresh start Claude already knows
+    if (fresh) this.choices.load(this.store.get(TLDOCUMENT_ID))
+    else this.choices.dirty = true
+    this.loaded = true
+    if (this.room) this.render(this.room)
+  }
+
+  /** The session lost its store: what Claude wrote and where is re-learned from the room. */
+  private lost() {
+    this.loaded = false
+    this.animator.stopAll()
+    this.written.clear()
+    this.placed.clear()
+    this.echoes.clear()
+  }
+
+  private get store() {
+    return this.session.store
+  }
+
+  /** People's choices travel with the canvas (saved in the document's meta). */
+  private saveChoices() {
+    if (!this.choices.dirty || !this.loaded) return
+    const doc = this.store.get(TLDOCUMENT_ID)
+    if (doc) this.store.put([this.choices.savedIn(doc)])
   }
 
   // ── writing the plan ──────────────────────────────────────────────────────
+
+  /** Write the difference between the plan and the canvas. Returns the items Claude changed. */
+  private write(board: Plan): TLShapeId[] {
+    const planned = new Set<string>([...board.frames.map(frame => frame.id), ...board.items.map(item => item.id)])
+    this.retire(planned)
+    for (const frame of board.frames) this.writeFrame(frame, board)
+    const changed = board.items.filter(item => this.writeItem(item)).map(item => item.id)
+    this.choices.keepOnly(planned)
+    return changed
+  }
+
+  /** Take off the board what Claude drew and no longer plans. Only its own shapes: never people's, or their copies. */
+  private retire(planned: Set<string>) {
+    const retired = this.shapes().filter(shape => isClaudes(shape) && !planned.has(shape.id))
+    if (!retired.length) return
+    const gone = new Set<string>(retired.map(shape => shape.id))
+    // a frame Claude removes would take its children with it: lift out what should survive
+    const lifted = this.shapes()
+      .filter(shape => gone.has(shape.parentId) && !gone.has(shape.id))
+      .map(shape => this.reparent(shape, PAGE))
+    if (lifted.length) this.put(lifted)
+    const bindings = this.store
+      .allRecords()
+      .filter((record): record is TLBinding => record.typeName === 'binding' && (gone.has(record.fromId) || gone.has(record.toId)))
+    this.store.remove([...bindings.map(binding => binding.id), ...retired.map(shape => shape.id)])
+    for (const shape of retired) this.animator.stop(shape.id)
+  }
+
+  private writeFrame(frame: FramePlan, board: Plan) {
+    if (this.choices.dismissed.has(frame.id)) {
+      // someone deleted this frame: it comes back only when there's something new to put in it
+      const fresh = board.items.some(
+        item => item.parent === frame.id && item.kind !== 'label' && item.kind !== 'arrow' && !this.choices.dismissed.has(item.id) && !this.shape(item.id),
+      )
+      if (!fresh) return
+      this.choices.undismiss(frame.id)
+      for (const item of board.items) if (item.parent === frame.id && item.kind === 'label') this.choices.undismiss(item.id)
+    }
+    const props = { w: frame.w, h: frame.h, name: frame.name, color: frame.color }
+    const meta = claudeMeta({ target: frame.target, refs: frame.refs })
+    const key = JSON.stringify(props)
+    const at = `${frame.x},${frame.y}`
+    let shape = this.shape(frame.id)
+    if (!shape) {
+      this.put([frameShape({ id: frame.id, parentId: PAGE, index: this.nextIndex(PAGE), x: frame.x, y: frame.y, opacity: 0 }, meta, props)])
+      this.animator.start(frame.id, { opacity: 1 }, FADE)
+    } else if (shape.type === 'frame') {
+      // tldraw drops a frame into whatever frame is under it when someone drags it: Claude's frames sit on the page
+      const parent = shape.parentId === PAGE ? undefined : this.shape(shape.parentId as TLShapeId)
+      if (parent && isClaudes(parent)) {
+        shape = this.reparent(shape, PAGE)
+        this.put([shape])
+      }
+      const moved = at !== this.placed.get(frame.id) && !this.choices.pinned.has(frame.id)
+      if (key !== this.written.get(frame.id) || moved) {
+        this.put([{ ...shape, meta, props: { ...shape.props, name: frame.name, color: frame.color } }])
+        this.animator.start(frame.id, { opacity: 1, w: frame.w, h: frame.h, ...(moved ? { x: frame.x, y: frame.y } : {}) }, GLIDE)
+      }
+    }
+    this.written.set(frame.id, key)
+    this.placed.set(frame.id, at)
+  }
+
+  /** Returns true when Claude changed this item (new, edited, or moved to another frame). */
+  private writeItem(item: ItemPlan): boolean {
+    if (this.choices.dismissed.has(item.id) || !this.shape(item.parent)) return false
+    if (item.kind === 'arrow') return this.writeArrow(item)
+
+    const spec = specFor(item)
+    const key = ownedKey(spec)
+    const at = `${item.parent}|${item.x},${item.y}`
+    let shape = this.shape(item.id)
+
+    if (!shape) {
+      this.put([createShape(spec, { id: item.id, parentId: item.parent, index: this.nextIndex(item.parent), x: item.x, y: item.y - 14, opacity: 0 })])
+      this.animator.start(item.id, { y: item.y, opacity: 1 }, FADE)
+      this.written.set(item.id, key)
+      this.placed.set(item.id, at)
+      return item.kind !== 'label'
+    }
+
+    let changed = false
+    if (key !== this.written.get(item.id)) {
+      shape = rewriteShape(shape, spec)
+      this.put([shape])
+      this.written.set(item.id, key)
+      changed = item.kind !== 'label'
+    }
+
+    if (at !== this.placed.get(item.id)) {
+      if (shape.parentId !== item.parent) {
+        // Claude moved it to another frame (sorted into a cluster): it flies there, even if someone had moved it
+        this.put([this.reparent(shape, item.parent)])
+        this.animator.start(item.id, { x: item.x, y: item.y, opacity: 1 }, FLY)
+        this.choices.unpin(item.id)
+        changed = true
+      } else if (!this.choices.pinned.has(item.id)) {
+        // making room for something else
+        this.animator.start(item.id, { x: item.x, y: item.y, opacity: 1 }, GLIDE)
+      }
+      this.placed.set(item.id, at)
+    }
+    return changed
+  }
+
+  private writeArrow(item: Extract<ItemPlan, { kind: 'arrow' }>) {
+    if (!this.shape(item.from) || !this.shape(item.to)) return false
+    const { props, owned } = arrowSpec(item.label)
+    const key = JSON.stringify(owned)
+    const shape = this.shape(item.id)
+    if (!shape) {
+      const at: Placement = { id: item.id, parentId: item.parent, index: this.nextIndex(item.parent), x: 0, y: 0, opacity: 0 }
+      this.put([
+        arrowShape(at, claudeMeta({ ref: item.ref }), props),
+        arrowBinding(item.id, 'start', item.from),
+        arrowBinding(item.id, 'end', item.to),
+      ])
+      this.animator.start(item.id, { opacity: 1 }, FADE)
+      this.written.set(item.id, key)
+      return true
+    }
+    if (key === this.written.get(item.id) || shape.type !== 'arrow') return false
+    this.put([{ ...shape, props: { ...shape.props, ...owned } }])
+    this.written.set(item.id, key)
+    return true
+  }
 
   /** People's shapes on the page, and Claude's frames someone moved, for plan() to flow around. */
   private surroundings(): Surroundings {
     const obstacles: Surroundings['obstacles'] = []
     const pinned: Surroundings['pinned'] = new Map()
-    for (const s of this.shapes()) {
-      if (s.parentId !== PAGE) continue
-      if (s.meta.or) {
-        if (s.type === 'frame' && this.pinned.has(s.id)) {
-          const p = s.props as { w: number; h: number }
-          pinned.set(s.id, { x: s.x, y: s.y, w: p.w, h: p.h })
+    for (const shape of this.shapes()) {
+      if (shape.parentId !== PAGE) continue
+      if (isClaudes(shape)) {
+        if (shape.type === 'frame' && this.choices.pinned.has(shape.id)) {
+          pinned.set(shape.id, { x: shape.x, y: shape.y, w: shape.props.w, h: shape.props.h })
         }
         continue
       }
-      const box = roughBounds(s)
+      const box = roughBounds(shape)
       if (box) obstacles.push(box)
     }
     return { obstacles, pinned }
   }
 
-  private remember(s: TLShape) {
-    const now = Date.now()
-    const recent = (this.ours.get(s.id) ?? []).filter(p => now - p.t < ECHO_MS)
-    recent.push({ parent: s.parentId, x: s.x, y: s.y, t: now })
-    this.ours.set(s.id, recent)
-  }
-
-  /** Is this position one Claude wrote (now or a moment ago)? */
-  private isOurs(s: TLShape) {
-    const now = Date.now()
-    return (this.ours.get(s.id) ?? []).some(
-      p => p.parent === s.parentId && Math.abs(p.x - s.x) < 0.5 && Math.abs(p.y - s.y) < 0.5 && (now - p.t < ECHO_MS || p === this.ours.get(s.id)!.at(-1)),
-    )
-  }
+  // ── store helpers ─────────────────────────────────────────────────────────
 
   private shapes() {
-    return this.store.allRecords().filter((r): r is TLShape => r.typeName === 'shape')
+    return this.store.allRecords().filter((record): record is TLShape => record.typeName === 'shape')
   }
 
-  private shape(id: TLShapeId) {
-    return this.store.get(id) as TLShape | undefined
+  private shape(id: TLShapeId): TLShape | undefined {
+    const record = this.store.get(id)
+    return record?.typeName === 'shape' ? record : undefined
   }
 
-  /** Put shapes, remembering where Claude put them. */
+  /** Put shapes, remembering where Claude put them (so their echoes aren't mistaken for people). */
   private put(records: TLRecord[]) {
-    for (const r of records) {
-      if (r.typeName === 'shape') {
-        const s = r as TLShape
-        this.remember(s)
-      }
-    }
+    for (const record of records) if (record.typeName === 'shape') this.echoes.remember(record)
     this.store.put(records)
   }
 
   private nextIndex(parentId: TLParentId): IndexKey {
     let top: IndexKey | null = null
-    for (const s of this.shapes()) if (s.parentId === parentId && (!top || s.index > top)) top = s.index
+    for (const shape of this.shapes()) if (shape.parentId === parentId && (!top || shape.index > top)) top = shape.index
     return getIndexAbove(top)
   }
 
   /** Page position of a shape (frames aren't rotated, so it's a sum of offsets). */
   private pagePos(id: TLParentId): { x: number; y: number } {
-    const s = this.store.get(id as TLShapeId) as TLRecord | undefined
-    if (s?.typeName !== 'shape') return { x: 0, y: 0 }
-    const p = this.pagePos(s.parentId)
-    return { x: p.x + s.x, y: p.y + s.y }
+    const shape = this.shape(id as TLShapeId)
+    if (!shape) return { x: 0, y: 0 }
+    const parent = this.pagePos(shape.parentId)
+    return { x: parent.x + shape.x, y: parent.y + shape.y }
   }
 
   /** Move a shape under a new parent without it jumping on screen. */
-  private reparent(s: TLShape, parentId: TLParentId): TLShape {
-    const abs = this.pagePos(s.id)
+  private reparent<S extends TLShape>(shape: S, parentId: TLParentId): S {
+    const abs = this.pagePos(shape.id)
     const base = parentId === PAGE ? { x: 0, y: 0 } : this.pagePos(parentId)
-    return { ...s, parentId, index: this.nextIndex(parentId), x: abs.x - base.x, y: abs.y - base.y }
-  }
-
-  private apply(p: Plan): TLShapeId[] {
-    const changed: TLShapeId[] = []
-    const want = new Set<TLShapeId>([...p.frames.map(f => f.id), ...p.items.map(i => i.id)])
-
-    transact(() => {
-      // what Claude took off the board (only its own shapes; never people's drawings)
-      const stale = this.shapes().filter(s => s.meta.or && !want.has(s.id))
-      if (stale.length) {
-        const gone = new Set(stale.map(s => s.id))
-        // a frame Claude removes takes its children with it: lift out what should survive
-        const lifted = this.shapes()
-          .filter(s => gone.has(s.parentId as TLShapeId) && !gone.has(s.id))
-          .map(s => this.reparent(s, PAGE))
-        if (lifted.length) this.put(lifted)
-        const bindings = this.store
-          .allRecords()
-          .filter(r => r.typeName === 'binding' && (gone.has((r as TLBinding).fromId) || gone.has((r as TLBinding).toId)))
-        this.store.remove([...bindings.map(b => b.id), ...gone])
-        for (const id of gone) this.anims.delete(id)
-      }
-
-      for (const f of p.frames) this.syncFrame(f)
-      for (const it of p.items) if (this.syncItem(it)) changed.push(it.id)
-    })
-    return changed
-  }
-
-  private syncFrame(f: FramePlan) {
-    if (this.dismissed.has(f.id)) return
-    const props = { w: f.w, h: f.h, name: f.name, color: f.color }
-    const meta = { or: true, target: f.target, refs: f.refs }
-    const at = `${f.x},${f.y}`
-    let s = this.shape(f.id)
-    if (!s) {
-      this.put([
-        schema.types.shape.create({
-          id: f.id,
-          type: 'frame',
-          parentId: PAGE,
-          index: this.nextIndex(PAGE),
-          x: f.x,
-          y: f.y,
-          opacity: 0,
-          meta,
-          props,
-        } as any),
-      ])
-      this.animate(f.id, { opacity: 1 }, FADE)
-    } else {
-      // tldraw drops a frame into whatever frame is under it when someone drags it: Claude's frames sit on the page
-      if (s.parentId !== PAGE && this.shape(s.parentId as TLShapeId)?.meta.or) {
-        s = this.reparent(s, PAGE)
-        this.put([s])
-      }
-      const moved = at !== this.placed.get(f.id) && !this.pinned.has(f.id)
-      if (JSON.stringify(props) !== this.written.get(f.id) || moved) {
-        this.put([{ ...s, meta, props: { ...s.props, name: f.name, color: f.color } } as TLShape])
-        this.animate(f.id, { opacity: 1, w: f.w, h: f.h, ...(moved ? { x: f.x, y: f.y } : {}) }, GLIDE)
-      }
-    }
-    this.written.set(f.id, JSON.stringify(props))
-    this.placed.set(f.id, at)
-  }
-
-  /** Returns true when Claude changed this item (new, edited, or moved to another frame). */
-  private syncItem(it: ItemPlan): boolean {
-    if (this.dismissed.has(it.id) || !this.shape(it.parent)) return false
-    if (it.kind === 'arrow') return this.syncArrow(it)
-
-    const spec = describe(it)
-    const key = JSON.stringify(spec.props)
-    const at = `${it.parent}|${it.x},${it.y}`
-    let s = this.shape(it.id)
-
-    if (!s) {
-      this.put([
-        schema.types.shape.create({
-          id: it.id,
-          type: spec.type,
-          parentId: it.parent,
-          index: this.nextIndex(it.parent),
-          x: it.x,
-          y: it.y - 14,
-          opacity: 0,
-          meta: spec.meta,
-          props: { ...spec.initial, ...spec.props },
-        } as any),
-      ])
-      this.animate(it.id, { y: it.y, opacity: 1 }, FADE)
-      this.written.set(it.id, key)
-      this.placed.set(it.id, at)
-      return it.kind !== 'label'
-    }
-
-    let changed = false
-    if (key !== this.written.get(it.id)) {
-      s = { ...s, meta: spec.meta, props: { ...s.props, ...spec.props } } as TLShape
-      this.put([s])
-      this.written.set(it.id, key)
-      changed = it.kind !== 'label'
-    }
-
-    if (at !== this.placed.get(it.id)) {
-      if (s.parentId !== it.parent) {
-        // Claude moved it to another frame (sorted into a cluster): it flies there, even if someone had moved it
-        this.put([this.reparent(s, it.parent)])
-        this.animate(it.id, { x: it.x, y: it.y, opacity: 1 }, FLY)
-        this.pinned.delete(it.id)
-        changed = true
-      } else if (!this.pinned.has(it.id)) {
-        // making room for something else
-        this.animate(it.id, { x: it.x, y: it.y, opacity: 1 }, GLIDE)
-      }
-      this.placed.set(it.id, at)
-    }
-    return changed
-  }
-
-  private syncArrow(it: Extract<ItemPlan, { kind: 'arrow' }>) {
-    if (!this.shape(it.from) || !this.shape(it.to)) return false
-    const { props, initial } = arrowProps(it.label)
-    const key = JSON.stringify(props)
-    const s = this.shape(it.id)
-    if (!s) {
-      this.put([
-        schema.types.shape.create({
-          id: it.id,
-          type: 'arrow',
-          parentId: it.parent,
-          index: this.nextIndex(it.parent),
-          opacity: 0,
-          meta: { or: true, ref: it.ref },
-          props: { ...initial, ...props },
-        } as any),
-        ...(['start', 'end'] as const).map(terminal =>
-          schema.types.binding.create({
-            id: createBindingId(`${it.id.slice('shape:'.length)}:${terminal}`),
-            type: 'arrow',
-            fromId: it.id,
-            toId: terminal === 'start' ? it.from : it.to,
-            props: { terminal, normalizedAnchor: { x: 0.5, y: 0.5 }, isPrecise: false, isExact: false, snap: 'none' },
-          } as any),
-        ),
-      ])
-      this.animate(it.id, { opacity: 1 }, FADE)
-      this.written.set(it.id, key)
-      return true
-    }
-    if (key === this.written.get(it.id)) return false
-    this.put([{ ...s, props: { ...s.props, ...props } } as TLShape])
-    this.written.set(it.id, key)
-    return true
-  }
-
-  // ── animation (Claude moves shapes the way a person would: you see them travel) ──
-
-  private animate(id: TLShapeId, to: Record<string, number>, how: { ms: number; ease: (t: number) => number }) {
-    const s = this.shape(id)
-    if (!s) return
-    const props = s.props as Record<string, unknown>
-    const from: Record<string, number> = {}
-    for (const k of Object.keys(to)) {
-      from[k] = k === 'x' || k === 'y' || k === 'opacity' ? (s as any)[k] : (props[k] as number)
-    }
-    this.anims.set(id, { start: Date.now(), ms: how.ms, ease: how.ease, from, to })
-    this.animTimer ??= setInterval(() => this.tickAnims(), 16)
-  }
-
-  private tickAnims() {
-    const now = Date.now()
-    const out: TLShape[] = []
-    for (const [id, a] of this.anims) {
-      const s = this.shape(id)
-      if (!s) {
-        this.anims.delete(id)
-        continue
-      }
-      const t = Math.min(1, (now - a.start) / a.ms)
-      const e = a.ease(t)
-      const v = (k: string) => a.from[k] + (a.to[k] - a.from[k]) * e
-      const next: any = { ...s, props: { ...s.props } }
-      for (const k of Object.keys(a.to)) {
-        if (k === 'x' || k === 'y' || k === 'opacity') next[k] = v(k)
-        else next.props[k] = v(k)
-      }
-      out.push(next)
-      if (t >= 1) this.anims.delete(id)
-    }
-    try {
-      if (out.length) transact(() => this.put(out))
-    } catch (err) {
-      console.error('[canvas] animation step failed:', err)
-      this.anims.clear()
-    }
-    if (!this.anims.size && this.animTimer) {
-      clearInterval(this.animTimer)
-      this.animTimer = null
-    }
+    return { ...shape, parentId, index: this.nextIndex(parentId), x: abs.x - base.x, y: abs.y - base.y }
   }
 
   // ── presence ──────────────────────────────────────────────────────────────
 
   /** Point at what just changed: cursor, selection, and (for followers) the camera. */
-  private lookAt(p: Plan, ids: TLShapeId[]) {
-    const boxes = ids.map(id => this.plannedBox(p, id)).filter((b): b is Box => !!b)
-    if (!boxes.length) return
-    const last = boxes[boxes.length - 1]
-    this.cursorGoal = { x: last.x + last.w - 8, y: last.y + last.h - 6 }
-
-    // followers see the whole frame if it's readable, otherwise just the change
-    const frames = [...new Set(ids.map(id => p.items.find(i => i.id === id)?.parent ?? id))]
-      .map(id => p.frames.find(f => f.id === id))
-      .filter((f): f is FramePlan => !!f)
-      .map(f => this.frameBox(f))
-    const area = union(frames.length ? frames : boxes)
-    this.camera = cameraFor(zoomFor(area) >= 0.55 ? area : union(boxes))
-
-    this.selected = ids.filter(id => !id.includes('label'))
-    if (this.clearSelection) clearTimeout(this.clearSelection)
-    this.clearSelection = setTimeout(() => {
-      this.selected = []
-    }, 2200)
+  private lookAt(board: Plan, ids: TLShapeId[]) {
+    const boxes = ids.map(id => this.plannedBox(board, id)).filter((box): box is Box => !!box)
+    const frames = [...new Set(ids.map(id => board.items.find(item => item.id === id)?.parent ?? id))]
+      .map(id => board.frames.find(frame => frame.id === id))
+      .filter((frame): frame is FramePlan => !!frame)
+      .map(frame => this.frameBox(frame))
+    this.presence.lookAt(
+      boxes,
+      frames,
+      ids.filter(id => !id.includes('label')),
+    )
   }
 
   /** Where a frame is now (it may have been dragged), at its planned size. */
-  private frameBox(f: FramePlan): Box {
-    const s = this.shape(f.id)
-    return { x: s?.x ?? f.x, y: s?.y ?? f.y, w: f.w, h: f.h }
+  private frameBox(frame: FramePlan): Box {
+    const shape = this.shape(frame.id)
+    return { x: shape?.x ?? frame.x, y: shape?.y ?? frame.y, w: frame.w, h: frame.h }
   }
 
   /** Where an item ends up (a sorted sticky is still mid-flight). */
-  private plannedBox(p: Plan, id: TLShapeId): Box | null {
-    const it = p.items.find(i => i.id === id)
-    if (!it || it.kind === 'arrow') {
-      const f = p.frames.find(fr => fr.id === id)
-      return f ? this.frameBox(f) : null
+  private plannedBox(board: Plan, id: TLShapeId): Box | null {
+    const item = board.items.find(i => i.id === id)
+    if (!item || item.kind === 'arrow') {
+      const frame = board.frames.find(f => f.id === id)
+      return frame ? this.frameBox(frame) : null
     }
-    const f = p.frames.find(fr => fr.id === it.parent)
-    const s = this.shape(it.id)
-    if (!f) return null
-    const fb = this.frameBox(f)
-    const pinned = s && this.pinned.has(it.id) && s.parentId === it.parent
-    const x = fb.x + (pinned ? s!.x : it.x)
-    const y = fb.y + (pinned ? s!.y : it.y)
-    const size = it.kind === 'sticky' ? { w: STICKY, h: STICKY } : it.kind === 'label' ? { w: it.w, h: 24 } : { w: it.w, h: it.h }
+    const frame = board.frames.find(f => f.id === item.parent)
+    if (!frame) return null
+    const frameAt = this.frameBox(frame)
+    const shape = this.shape(item.id)
+    const keptWhereMoved = shape && this.choices.pinned.has(item.id) && shape.parentId === item.parent
+    const x = frameAt.x + (keptWhereMoved ? shape.x : item.x)
+    const y = frameAt.y + (keptWhereMoved ? shape.y : item.y)
+    const size = item.kind === 'sticky' ? { w: STICKY, h: STICKY } : item.kind === 'label' ? { w: item.w, h: 24 } : { w: item.w, h: item.h }
     return { x, y, ...size }
   }
-
-  private tickPresence() {
-    const c = this.cursor
-    const goal = this.cursorGoal
-    const dx = goal.x - c.x
-    const dy = goal.y - c.y
-    const moving = Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5
-    if (moving) {
-      c.x += dx * 0.14
-      c.y += dy * 0.14
-    }
-    const now = Date.now()
-    // stay "active" so the cursor never fades out: Claude is always in the room
-    if (!moving && now - this.lastPresence < 1000 && this.presence.get()?.chatMessage === this.chat) return
-    this.lastPresence = now
-    this.presence.set(
-      InstancePresenceRecordType.create({
-        id: InstancePresenceRecordType.createId('claude'),
-        userId: createUserId('claude'),
-        userName: 'Claude',
-        color: COLOR,
-        currentPageId: PAGE,
-        lastActivityTimestamp: now,
-        cursor: { x: c.x, y: c.y, type: 'default', rotation: 0 },
-        camera: this.camera,
-        screenBounds: { x: 0, y: 0, w: SCREEN.w, h: SCREEN.h },
-        selectedShapeIds: this.selected,
-        chatMessage: this.chat,
-      }),
-    )
-  }
-}
-
-// ── helpers ─────────────────────────────────────────────────────────────────
-
-function union(boxes: Box[]): Box {
-  const x = Math.min(...boxes.map(b => b.x))
-  const y = Math.min(...boxes.map(b => b.y))
-  const r = Math.max(...boxes.map(b => b.x + b.w))
-  const btm = Math.max(...boxes.map(b => b.y + b.h))
-  return { x, y, w: r - x, h: btm - y }
-}
-
-const MARGIN = 96
-const zoomFor = (b: Box) => Math.min(1, (SCREEN.w - MARGIN * 2) / b.w, (SCREEN.h - MARGIN * 2) / b.h)
-
-/** A camera that centres `b` on Claude's screen. tldraw: screen = (page + camera) * z */
-function cameraFor(b: Box) {
-  const z = Math.max(0.1, zoomFor(b))
-  return { x: SCREEN.w / z / 2 - (b.x + b.w / 2), y: SCREEN.h / z / 2 - (b.y + b.h / 2), z }
 }
 
 /**
- * An in-process socket pair: the room sees an ordinary WebSocket, Claude's
- * sync client sees an ordinary client socket.
+ * A person's shape's page box, from its props (there's no editor on the server
+ * to measure text). Freehand strokes and arrows are skipped: people draw over
+ * the board all the time, and those shouldn't push Claude's frames around.
  */
-function loopback(room: TLSocketRoom<TLRecord>, sessionId: string): TLPersistentClientSocket<any, any> {
-  const toClient = new Set<(msg: any) => void>()
-  const toServer = { message: new Set<(e: { data: string }) => void>(), close: new Set<() => void>(), error: new Set<() => void>() }
-  type Ev = keyof typeof toServer
-
-  const server = {
-    readyState: 1,
-    send(data: string) {
-      const msg = JSON.parse(data)
-      queueMicrotask(() => toClient.forEach(cb => cb(msg)))
-    },
-    close() {
-      server.readyState = 3
-      toServer.close.forEach(cb => cb())
-    },
-    addEventListener(type: Ev, cb: any) {
-      toServer[type]?.add(cb)
-    },
-    removeEventListener(type: Ev, cb: any) {
-      toServer[type]?.delete(cb)
-    },
+function roughBounds(shape: TLShape): Box | null {
+  const { x, y } = shape
+  switch (shape.type) {
+    case 'note': {
+      const { growY, scale } = shape.props
+      return { x, y, w: STICKY * scale, h: (STICKY + growY) * scale }
+    }
+    case 'text':
+      return { x, y, w: shape.props.w * shape.props.scale, h: 60 * shape.props.scale }
+    case 'geo':
+      return { x, y, w: shape.props.w, h: shape.props.h + shape.props.growY }
+    case 'frame':
+    case 'image':
+    case 'video':
+    case 'embed':
+    case 'bookmark':
+      return shape.props.w && shape.props.h ? { x, y, w: shape.props.w, h: shape.props.h } : null
+    default:
+      return null
   }
-  room.handleSocketConnect({ sessionId, socket: server as any })
-
-  return {
-    connectionStatus: 'online',
-    sendMessage(msg: unknown) {
-      const data = JSON.stringify(msg)
-      queueMicrotask(() => toServer.message.forEach(cb => cb({ data })))
-    },
-    onReceiveMessage(cb: (msg: any) => void) {
-      toClient.add(cb)
-      return () => toClient.delete(cb)
-    },
-    onStatusChange() {
-      return () => {}
-    },
-    restart() {},
-    close() {
-      server.close()
-    },
-  } as TLPersistentClientSocket<any, any>
 }

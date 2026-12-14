@@ -1,27 +1,23 @@
-import type { Note, Room, Topic } from '@openroom/shared'
-import { ArrowUpRight, CircleCheck, CircleHelp, ListTodo, type LucideIcon } from 'lucide-react'
+import { ownerDue, type Note, type Room } from '@openroom/shared'
+import { ArrowUpRight, CircleCheck, CircleHelp, ListTodo } from 'lucide-react'
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty'
-import { clock } from '@/lib/format'
+import { clock, noteText } from '@/lib/format'
 import { useFocus } from './focus'
 
-type Outcome = { label: string; icon: LucideIcon; items: Note[] }
-
-export function outcomes(notes: Note[]): Outcome[] {
+/** Decisions, action items and open questions, in that order. */
+export function outcomes(notes: Note[]) {
   return [
-    { label: 'Decisions', icon: CircleCheck, items: notes.filter((n: Note): boolean => n.kind === 'decision') },
-    { label: 'Action items', icon: ListTodo, items: notes.filter((n: Note): boolean => n.kind === 'action') },
-    {
-      label: 'Open questions',
-      icon: CircleHelp,
-      items: notes.filter((n: Note): boolean => n.kind === 'question' && !n.answer),
-    },
+    { label: 'Decisions', icon: CircleCheck, items: notes.filter(n => n.kind === 'decision') },
+    { label: 'Action items', icon: ListTodo, items: notes.filter(n => n.kind === 'action') },
+    { label: 'Open questions', icon: CircleHelp, items: notes.filter(n => n.kind === 'question' && !n.answer) },
   ]
 }
 
-export function MeetingNotes({ room }: { room: Room }): React.JSX.Element {
-  const { revealOnBoard }: ReturnType<typeof useFocus> = useFocus()
-  const groups: Outcome[] = outcomes(room.notes)
-  const topics: Topic[] = room.board.topics
+/** The Notes tab: the agenda with a line per topic, then the outcomes. `notes` skips deleted stickies. */
+export function MeetingNotes({ room, notes }: { room: Room; notes: Note[] }) {
+  const { revealOnBoard } = useFocus()
+  const groups = outcomes(notes)
+  const topics = room.board.topics
   return (
     <article className="mx-auto max-w-3xl px-6 py-10 wrap-anywhere sm:px-12 sm:py-14">
       <h1 className="font-serif text-4xl tracking-tight">{room.title}</h1>
@@ -33,7 +29,7 @@ export function MeetingNotes({ room }: { room: Room }): React.JSX.Element {
         <section className="mt-9">
           <h2 className="mb-4 font-serif text-2xl">Summary</h2>
           <ol className="flex flex-col gap-4">
-            {topics.map((topic: Topic): React.JSX.Element => (
+            {topics.map(topic => (
               <li key={topic.id} className="flex items-baseline gap-4">
                 <span className="w-12 shrink-0 font-mono text-xs text-muted-foreground">{clock(topic.startMs)}</span>
                 <div>
@@ -45,7 +41,7 @@ export function MeetingNotes({ room }: { room: Room }): React.JSX.Element {
           </ol>
         </section>
       )}
-      {!topics.length && !groups.some((g: Outcome): boolean => g.items.length > 0) && (
+      {!topics.length && !groups.some(g => g.items.length > 0) && (
         <Empty>
           <EmptyHeader>
             <EmptyTitle>{room.status === 'ended' ? 'No meeting notes' : 'Listening for the first topic…'}</EmptyTitle>
@@ -53,24 +49,23 @@ export function MeetingNotes({ room }: { room: Room }): React.JSX.Element {
           </EmptyHeader>
         </Empty>
       )}
-      {groups.map(({ label, items }: Outcome): React.JSX.Element | null =>
+      {groups.map(({ label, items }) =>
         !items.length ? null : (
           <section className="mt-8 border-t pt-6" key={label}>
             <h2 className="mb-3 font-serif text-2xl">{label}</h2>
             <ul>
-              {items.map((n: Note): React.JSX.Element => (
+              {items.map(n => (
                 <li key={n.id}>
                   <button
                     className="flex w-full items-baseline gap-3 rounded-lg px-2 py-2 text-left text-base hover:bg-paper"
-                    onClick={(): void => revealOnBoard({ refs: [n.id] })}
+                    onClick={() => revealOnBoard({ refs: [n.id] })}
                   >
                     <ArrowUpRight className="size-4 shrink-0 text-primary" />
                     <span>
-                      {n.text}
-                      <span className="text-muted-foreground">
-                        {n.owner && ` · ${n.owner}`}
-                        {n.due && ` · ${n.due}`}
-                      </span>
+                      {noteText(n)}
+                      {ownerDue(n.owner, n.due) && (
+                        <span className="text-muted-foreground"> · {ownerDue(n.owner, n.due)}</span>
+                      )}
                     </span>
                   </button>
                 </li>

@@ -1,37 +1,84 @@
-import { registerApiRoute } from '@mastra/core/server'
+import { timingSafeEqual } from 'node:crypto'
+import { registerApiRoute, type MiddlewareHandler } from '@mastra/core/server'
 import { AskBody, CreateRoomBody, type RoomEvent } from '@openroom/shared'
-import { RecallMeeting, recallToken } from '../meeting/recall.ts'
-import { closeCanvas } from '../canvas/server.ts'
+import type { z } from 'zod'
+import { closeCanvas, syncListening } from '../canvas/server.ts'
+import { env } from '../env.ts'
+import { errorText, log } from '../log.ts'
+import { RecallMeeting, recallTokenOk } from '../meeting/recall.ts'
+import { StartError } from '../meeting/types.ts'
 import { closeRoom, getController, openRoom } from '../room/controller.ts'
 import { rooms } from '../room/store.ts'
+import { storageWritable } from './boot.ts'
 
 /**
  * openroom's HTTP API, served by the Mastra server next to its built-in routes.
+ * The browser never calls it directly: the web app forwards /api/rooms/* here
+ * with the x-openroom-agent-token header (AGENT_TOKEN).
  *
+ *   GET  /health              liveness, served by Mastra itself (no token)
+ *   GET  /ready               sync socket bound, data dir writable, API key set
  *   POST /rooms               start a meeting (mock replay, or a bot joining a Meet)
  *   GET  /rooms               every meeting, newest first (the list on the home page)
  *   GET  /rooms/:id           room snapshot
  *   DELETE /rooms/:id         delete a finished meeting and its board
  *   GET  /rooms/:id/events    live updates (Server-Sent Events)
  *   POST /rooms/:id/ask       "Ask Claude" box on the board
- *   POST /recall/:id          Recall's transcript webhook (via the web app's /hooks/recall/:id)
+ *   POST /rooms/:id/end       end the meeting now
+ *   POST /recall/:id          Recall's transcript webhook (via the web app's /hooks/recall/:id; HMAC token, no agent token)
  */
+
+/** Every route but /health and the Recall webhook needs the agent token, when one is set. Mastra's own /api routes too. */
+export const requireAgentToken: MiddlewareHandler = async (c, next) => {
+  if (!env.AGENT_TOKEN) return next()
+  const path = new URL(c.req.url).pathname
+  if (path === '/health' || path.startsWith('/recall/')) return next()
+  const got = Buffer.from(c.req.header('x-openroom-agent-token') ?? '')
+  const want = Buffer.from(env.AGENT_TOKEN)
+  if (got.length !== want.length || !timingSafeEqual(got, want)) return c.json({ error: 'unauthorized' }, 401)
+  return next()
+}
+
+/** A request body, parsed with `schema`. Malformed JSON is an error, never a default. */
+async function parseBody<S extends z.ZodType>(req: { json(): Promise<unknown> }, schema: S) {
+  let raw: unknown
+  try {
+    raw = await req.json()
+  } catch {
+    return { ok: false as const, error: 'The request body must be JSON' }
+  }
+  const parsed = schema.safeParse(raw)
+  if (!parsed.success) return { ok: false as const, error: parsed.error.issues[0]?.message ?? 'Invalid request', issues: parsed.error.issues }
+  return { ok: true as const, data: parsed.data as z.output<S> }
+}
+
+const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
+/** rooms we already logged an ignored webhook for (Recall can send a few more after the end) */
+const ignoredWebhooks = new Set<string>()
+
 export const routes = [
-  // for the host's health check
-  registerApiRoute('/health', { method: 'GET', handler: async c => c.json({ ok: true }) }),
+  registerApiRoute('/ready', {
+    method: 'GET',
+    handler: async c => {
+      const checks = { sync: syncListening(), storage: storageWritable(), anthropicKey: Boolean(env.ANTHROPIC_API_KEY) }
+      const ok = Object.values(checks).every(Boolean)
+      return c.json({ ok, ...checks }, ok ? 200 : 503)
+    },
+  }),
 
   registerApiRoute('/rooms', {
     method: 'POST',
     handler: async c => {
-      const body = CreateRoomBody.safeParse(await c.req.json().catch(() => ({})))
-      if (!body.success) return c.json({ error: body.error.issues }, 400)
+      const body = await parseBody(c.req, CreateRoomBody)
+      if (!body.ok) return c.json({ error: body.error, issues: body.issues }, 400)
       try {
         const room = await openRoom(c.get('mastra'), body.data)
         return c.json({ id: room.id, url: `/r/${room.id}` }, 201)
       } catch (err) {
-        // usually the meeting bot refused the request: show why on the start page
-        console.error('[openroom] could not start the room:', err)
-        return c.json({ error: `Couldn’t send the bot: ${String(err).replace(/^Error: /, '').slice(0, 300)}` }, 502)
+        // a reason people can act on ("Not a Google Meet link"); provider and file errors stay in the log
+        if (err instanceof StartError) return c.json({ error: err.message }, err.status)
+        log(undefined, 'server', { event: 'start failed', error: errorText(err) })
+        return c.json({ error: 'Couldn’t start the meeting. Try again in a moment.' }, 502)
       }
     },
   }),
@@ -49,8 +96,9 @@ export const routes = [
       if (!room) return c.json({ error: 'not found' }, 404)
       if (room.status !== 'ended') return c.json({ error: 'The meeting is still running' }, 409)
       closeRoom(id)
-      rooms.delete(id)
-      closeCanvas(id)
+      rooms.delete(id) // open boards get a `deleted` event and their stream closes
+      closeCanvas(id) // and their whiteboard socket closes with NOT_FOUND
+      log(id, 'room', { event: 'deleted' })
       return c.json({ ok: true })
     },
   }),
@@ -71,25 +119,41 @@ export const routes = [
       if (!room) return c.json({ error: 'not found' }, 404)
 
       const encoder = new TextEncoder()
-      let cleanup = () => {}
+      let close = () => {}
       const body = new ReadableStream<Uint8Array>({
-        start(controller) {
-          const send = (event: RoomEvent) =>
-            controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`))
-          send({ type: 'snapshot', room })
-          const unsubscribe = rooms.subscribe(id, send)
-          const ping = setInterval(() => controller.enqueue(encoder.encode(': ping\n\n')), 15_000)
-          cleanup = () => {
+        start(stream) {
+          let closed = false
+          let unsubscribe = () => {}
+          let ping: NodeJS.Timeout | undefined
+          close = () => {
+            if (closed) return
+            closed = true
             unsubscribe()
             clearInterval(ping)
+            try {
+              stream.close()
+            } catch {}
           }
-          c.req.raw.signal.addEventListener('abort', () => {
-            cleanup()
-            controller.close()
-          })
+          // one broken stream must never throw into whoever changed the room
+          const write = (text: string) => {
+            if (closed) return
+            try {
+              stream.enqueue(encoder.encode(text))
+            } catch {
+              close()
+            }
+          }
+          const send = (event: RoomEvent) => {
+            write(`data: ${JSON.stringify(event)}\n\n`)
+            if (event.type === 'deleted') close()
+          }
+          send({ type: 'snapshot', room })
+          unsubscribe = rooms.subscribe(id, send)
+          ping = setInterval(() => write(': ping\n\n'), 15_000)
+          c.req.raw.signal.addEventListener('abort', () => close())
         },
         cancel() {
-          cleanup()
+          close()
         },
       })
       return new Response(body, {
@@ -105,12 +169,38 @@ export const routes = [
   registerApiRoute('/rooms/:id/ask', {
     method: 'POST',
     handler: async c => {
-      const controller = getController(c.req.param('id'))
-      if (!controller) return c.json({ error: 'not found' }, 404)
-      const body = AskBody.safeParse(await c.req.json().catch(() => ({})))
-      if (!body.success) return c.json({ error: body.error.issues }, 400)
-      controller.ask(body.data.text, body.data.from, body.data.selection)
+      const room = rooms.get(c.req.param('id'))
+      if (!room) return c.json({ error: 'not found' }, 404)
+      if (room.agent === 'scripted') return c.json({ error: 'Replays can’t take questions' }, 409)
+      const controller = getController(room.id)
+      if (room.status === 'ended' || !controller) return c.json({ error: 'Meeting has ended' }, 409)
+      const body = await parseBody(c.req, AskBody)
+      if (!body.ok) return c.json({ error: body.error, issues: body.issues }, 400)
+      const result = controller.ask(body.data.text, body.data.from, body.data.selection)
+      if (result === 'ended') return c.json({ error: 'Meeting has ended' }, 409)
+      if (result === 'replay') return c.json({ error: 'Replays can’t take questions' }, 409)
+      if (result === 'busy') return c.json({ error: 'Claude has too many questions waiting. Try again in a moment.' }, 429)
       return c.json({ ok: true })
+    },
+  }),
+
+  registerApiRoute('/rooms/:id/end', {
+    method: 'POST',
+    handler: async c => {
+      const id = c.req.param('id')
+      const room = rooms.get(id)
+      if (!room) return c.json({ error: 'not found' }, 404)
+      if (room.status === 'ended') return c.json(room)
+      const controller = getController(id)
+      if (controller) {
+        // ending waits for Claude's last board pass; don't hold the request for all of it
+        await Promise.race([controller.end(), sleep(5_000)])
+      } else {
+        // nothing is running it (it should have been picked up at boot): just close it
+        rooms.setStatus(id, 'ended')
+      }
+      log(id, 'room', { event: 'end requested' })
+      return c.json(rooms.get(id) ?? room)
     },
   }),
 
@@ -118,10 +208,20 @@ export const routes = [
     method: 'POST',
     handler: async c => {
       const id = c.req.param('id')
-      if (c.req.query('token') !== recallToken(id)) return c.json({ error: 'bad token' }, 401)
+      if (!recallTokenOk(id, c.req.query('token'))) return c.json({ error: 'bad token' }, 401)
+      let body: unknown
+      try {
+        body = await c.req.json()
+      } catch {
+        return c.json({ error: 'The request body must be JSON' }, 400)
+      }
       const meeting = getController(id)?.meeting
       // answer 200 even for a room that's gone, so Recall doesn't keep retrying
-      if (meeting instanceof RecallMeeting) meeting.handleEvent(await c.req.json().catch(() => ({})))
+      if (meeting instanceof RecallMeeting) meeting.handleEvent(body)
+      else if (!ignoredWebhooks.has(id)) {
+        ignoredWebhooks.add(id)
+        log(id, 'recall', { event: 'webhook ignored', reason: 'no live meeting for this room' })
+      }
       return c.json({ ok: true })
     },
   }),

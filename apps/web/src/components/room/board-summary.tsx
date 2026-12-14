@@ -1,5 +1,5 @@
 import { ChevronDown, List, Palette } from 'lucide-react'
-import type { Note, Room, Topic } from '@openroom/shared'
+import type { Note, Topic } from '@openroom/shared'
 import { Button } from '@/components/ui/button'
 import {
   DropdownMenu,
@@ -9,6 +9,7 @@ import {
   DropdownMenuLabel,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
+import { noteLine } from '@/lib/format'
 import { useFocus } from './focus'
 import { outcomes } from './meeting-notes'
 
@@ -20,10 +21,10 @@ export const PAPER: Record<Note['kind'], string> = {
   number: '#ebe7df',
 }
 
-export function BoardSummary({ room }: { room: Room }): React.JSX.Element {
-  const { revealOnBoard }: ReturnType<typeof useFocus> = useFocus()
-  const topics: Topic[] = room.board.topics
-  const latest: Topic | undefined = topics.at(-1)
+/** The agenda, then decisions / actions / open questions as counts you can open. `notes` skips deleted stickies. */
+export function BoardSummary({ topics, notes }: { topics: Topic[]; notes: Note[] }) {
+  const { revealOnBoard } = useFocus()
+  const latest = topics.at(-1)
   return (
     <div className="flex min-w-0 flex-1 items-center gap-1 max-sm:overflow-x-auto">
       {latest && (
@@ -38,7 +39,7 @@ export function BoardSummary({ room }: { room: Room }): React.JSX.Element {
           <DropdownMenuContent align="start" className="max-h-96 w-80 overflow-y-auto">
             <DropdownMenuGroup>
               <DropdownMenuLabel>Agenda</DropdownMenuLabel>
-              {topics.map((t: Topic): React.JSX.Element => (
+              {topics.map(t => (
                 <div key={t.id} className="px-2 py-2 text-sm wrap-anywhere">
                   <p className="font-medium">{t.title}</p>
                   <p className="text-muted-foreground">{t.gist}</p>
@@ -49,31 +50,30 @@ export function BoardSummary({ room }: { room: Room }): React.JSX.Element {
         </DropdownMenu>
       )}
       <span className="flex-1" />
-      {outcomes(room.notes).map(
-        ({ label, items, icon: Icon }: ReturnType<typeof outcomes>[number]): React.JSX.Element | null =>
-          !items.length ? null : (
-            <DropdownMenu key={label}>
-              <DropdownMenuTrigger asChild>
-                <Button variant="ghost" size="sm" aria-label={`${label} (${items.length})`} className="max-sm:px-1">
-                  <Icon className="text-primary" />
-                  {items.length}
-                  <span className="hidden xl:inline">
-                    {items.length === 1 ? label.toLowerCase().slice(0, -1) : label.toLowerCase()}
-                  </span>
-                </Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="max-h-80 w-80">
-                <DropdownMenuGroup>
-                  <DropdownMenuLabel>{label}</DropdownMenuLabel>
-                  {items.map((n: Note): React.JSX.Element => (
-                    <DropdownMenuItem key={n.id} onSelect={(): void => revealOnBoard({ refs: [n.id] })}>
-                      {[n.text, n.owner, n.due].filter(Boolean).join(' · ')}
-                    </DropdownMenuItem>
-                  ))}
-                </DropdownMenuGroup>
-              </DropdownMenuContent>
-            </DropdownMenu>
-          ),
+      {outcomes(notes).map(({ label, items, icon: Icon }) =>
+        !items.length ? null : (
+          <DropdownMenu key={label}>
+            <DropdownMenuTrigger asChild>
+              <Button variant="ghost" size="sm" aria-label={`${label} (${items.length})`} className="max-sm:px-1">
+                <Icon className="text-primary" />
+                {items.length}
+                <span className="hidden xl:inline">
+                  {items.length === 1 ? label.toLowerCase().slice(0, -1) : label.toLowerCase()}
+                </span>
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="max-h-80 w-80">
+              <DropdownMenuGroup>
+                <DropdownMenuLabel>{label}</DropdownMenuLabel>
+                {items.map(n => (
+                  <DropdownMenuItem key={n.id} onSelect={() => revealOnBoard({ refs: [n.id] })}>
+                    {noteLine(n)}
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuGroup>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        ),
       )}
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
@@ -84,7 +84,7 @@ export function BoardSummary({ room }: { room: Room }): React.JSX.Element {
         <DropdownMenuContent align="end">
           <DropdownMenuGroup>
             <DropdownMenuLabel>Sticky notes</DropdownMenuLabel>
-            {Object.entries(PAPER).map(([label, color]: [string, string]): React.JSX.Element => (
+            {Object.entries(PAPER).map(([label, color]) => (
               <div key={label} className="flex items-center gap-2 px-2 py-1 text-sm capitalize">
                 <span className="size-4 rounded-sm" style={{ background: color }} />
                 {label}

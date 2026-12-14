@@ -1,430 +1,477 @@
-import { openCanvas } from '../canvas/server.ts'
+import { randomUUID } from 'node:crypto'
 import type { Mastra } from '@mastra/core'
-import { RequestContext } from '@mastra/core/request-context'
 import type { CreateRoomBody, Room, TranscriptSegment } from '@openroom/shared'
-import { HighlighterOutput } from '../mastra/agents/highlighter.ts'
-import type { BoardRequestContext } from '../mastra/tools/board-tools.ts'
-import type { TeammateRequestContext } from '../mastra/agents/teammate.ts'
-import { MockMeeting } from '../meeting/mock.ts'
-import { RecallMeeting, recallConfigured } from '../meeting/recall.ts'
+import { closeCanvas, openCanvas, retireClaude } from '../canvas/server.ts'
+import { env, meetingBot } from '../env.ts'
+import { errorText, log } from '../log.ts'
+import { runBoardAgent } from '../loops/board.ts'
+import { highlight } from '../loops/highlighter.ts'
+import { failureReason, TIMEOUT_MS } from '../loops/model.ts'
+import { runTeammate } from '../loops/teammate.ts'
+import type { Ask } from '../loops/types.ts'
+import { loadScript, MockMeeting } from '../meeting/mock.ts'
+import { RecallMeeting } from '../meeting/recall.ts'
+import { StartError, type MeetingCallbacks, type MeetingSource } from '../meeting/types.ts'
 import { VexaMeeting } from '../meeting/vexa.ts'
-import type { MeetingCallbacks, MeetingSource } from '../meeting/types.ts'
 import { ScriptedAgent } from './scripted-agent.ts'
 import { rooms } from './store.ts'
 
-const SLOW_LOOP_MS = Number(process.env.OPENROOM_SLOW_LOOP_MS ?? 25_000)
-const FAST_WINDOW = 12 // segments of context for the highlighter
-const BOARD_WINDOW = 80 // segments of context for the board agent (at least)
 /**
- * The board agent's transcript starts on a multiple of this, and is sent in
- * blocks of this many segments, so earlier blocks are byte-identical from one
- * run to the next and come back from the prompt cache.
- */
-const CHUNK = 20
-const CACHE = { anthropic: { cacheControl: { type: 'ephemeral' as const } } }
-
-/** Effort per loop; the models are set in the agents (OPENROOM_*_MODEL). */
-const BOARD_EFFORT = (process.env.OPENROOM_BOARD_EFFORT ?? 'low') as Effort
-const NOTES_EFFORT = (process.env.OPENROOM_NOTES_EFFORT ?? 'low') as Effort
-const TEAMMATE_EFFORT = (process.env.OPENROOM_TEAMMATE_EFFORT ?? 'low') as Effort
-type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
-
-/** The teammate: on unless OPENROOM_TEAMMATE=off. */
-const TEAMMATE = process.env.OPENROOM_TEAMMATE !== 'off'
-const TEAMMATE_LOOP_MS = Number(process.env.OPENROOM_TEAMMATE_MS ?? 40_000)
-/** at least this long between two messages nobody asked for, so it doesn't chatter */
-const TEAMMATE_QUIET_MS = 60_000
-const TEAMMATE_WINDOW = 60 // segments of context (at least)
-
-/**
- * Anthropic options for a call. Opus and Sonnet get the server-side fallback:
- * if a safety classifier declines a request, it's retried on another model
- * instead of the board silently not updating. Haiku has no server-side fallback.
- */
-const anthropicOptions = (model: string, effort: Effort) => ({
-  anthropic: {
-    effort,
-    ...(/haiku/.test(model) ? {} : { fallbacks: 'default' as const, anthropicBeta: ['server-side-fallback-2026-07-01'] }),
-  },
-})
-
-/** One line per model call: what it cost and whether the cache worked. */
-function logUsage(loop: string, model: string, ms: number, u: Record<string, unknown> | undefined, tools: string[] = []) {
-  const n = (k: string) => Number(u?.[k] ?? 0)
-  console.log(
-    `[usage] ${loop} ${model} ${ms}ms in=${n('inputTokens')} cached=${n('cachedInputTokens')} out=${n('outputTokens')} reasoning=${n('reasoningTokens')}${tools.length ? ` tools=${tools.join(',')}` : ''}`,
-  )
-}
-// "Claude, …": speech-to-text often hears clot / clod / clode / claud, and Клод / Клауд in Russian
-const ADDRESSED = /(^|[^\p{L}])(claude?|clode|clod|clot|openroom|клод|клауд)(?=[^\p{L}]|$)/iu
-
-/**
- * Runs one meeting: the meeting source feeds transcript segments in, and two
- * loops turn them into the board.
+ * Runs one meeting. The meeting source feeds transcript segments in, and
+ * three loops turn them into the board:
  *
- *   fast loop  every finished sentence → Haiku → sticky notes: ideas, decisions,
- *              actions, questions, numbers
- *   slow loop  every ~25 s or on "Claude, …" → Opus with board tools → topic,
- *              sticky clusters, diagram, comparisons, timeline
- *   teammate   every ~40 s, after an open question, or on "Claude, …" → Opus
- *              with web search → a suggestion, risk, looked-up fact or answer
- *              in the panel (answers to spoken questions also go in the call chat)
+ *   highlighter   every finished sentence → Haiku → sticky notes   (loops/highlighter.ts)
+ *   board agent   every ~25 s, or "Claude, …" → Opus + board tools  (loops/board.ts)
+ *   teammate      every ~40 s, after an open question, or "Claude, …"
+ *                 → Opus + web search → a message in the panel     (loops/teammate.ts)
  *
+ * This file is the lifecycle around them: start, queueing, ending, disposal.
  * Mock meetings without an API key replay a recorded agent run instead
  * (room/scripted-agent.ts), through the same store calls.
  */
+
+// "Claude, …": speech-to-text often hears clot / clod / clode / claud, and Клод / Клауд in Russian
+const ADDRESSED = /(^|[^\p{L}])(claude?|clode|clod|clot|openroom|клод|клауд)(?=[^\p{L}]|$)/iu
+/** a failed ask is tried this many more times, after 5 s and then 10 s */
+const MAX_RETRIES = 2
+/** at most this many questions waiting per agent */
+const MAX_ASKS = 20
+/** at least this long between two teammate messages nobody asked for, so it doesn't chatter */
+const TEAMMATE_QUIET_MS = 60_000
+/** failures in a row before the room is told Claude is having trouble */
+const TROUBLE_AFTER: Record<'highlighter' | 'board agent' | 'teammate', number> = {
+  highlighter: 3,
+  'board agent': 2,
+  teammate: 2,
+}
+const shortId = () => randomUUID().slice(0, 8)
+const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms))
+/** Wait for all of `work`, but no longer than `ms`. */
+const settle = (work: (Promise<unknown> | undefined)[], ms: number) =>
+  Promise.race([Promise.allSettled(work), sleep(ms)])
+
+/**
+ * One agent that runs at most once at a time. Questions wait in order and
+ * each leaves the queue only after a run with it succeeded; automatic
+ * refreshes ("anything new?") need no queue: the next tick asks again.
+ */
+class Lane {
+  readonly asks: Ask[] = []
+  running?: Promise<void>
+  closed = false
+  private retryAt = 0
+  private retryTimer?: NodeJS.Timeout
+
+  constructor(
+    private run: (ask?: Ask) => Promise<void>,
+    private wantsRefresh: () => boolean,
+    private gaveUp: (ask: Ask) => void,
+  ) {}
+
+  /** Run now if idle: the oldest question first, else a refresh if there's something new. */
+  kick() {
+    if (this.running || this.closed || Date.now() < this.retryAt) return
+    const ask = this.asks[0]
+    if (!ask && !this.wantsRefresh()) return
+    this.running = this.once(ask).finally(() => {
+      this.running = undefined
+      // someone asked while it was busy: answer them now, not on the next tick
+      if (this.asks.length) this.kick()
+    })
+  }
+
+  /** One last run at the end of the meeting, even though the lane is closed. */
+  async last() {
+    await this.running
+    if (this.asks[0] || this.wantsRefresh()) await this.once(this.asks[0])
+  }
+
+  private async once(ask?: Ask) {
+    try {
+      await this.run(ask)
+      if (ask) this.drop(ask)
+    } catch {
+      if (!ask) return // a refresh: the next tick tries again
+      if (++ask.attempts > MAX_RETRIES) {
+        this.drop(ask)
+        this.gaveUp(ask)
+        return
+      }
+      const delay = 5_000 * 2 ** (ask.attempts - 1)
+      this.retryAt = Date.now() + delay
+      clearTimeout(this.retryTimer)
+      this.retryTimer = setTimeout(() => this.kick(), delay)
+    }
+  }
+
+  private drop(ask: Ask) {
+    const i = this.asks.findIndex(a => a.id === ask.id)
+    if (i !== -1) this.asks.splice(i, 1)
+  }
+
+  close() {
+    this.closed = true
+    clearTimeout(this.retryTimer)
+  }
+}
+
+export type AskResult = 'queued' | 'ended' | 'replay' | 'busy'
+
 export class RoomController {
   private source: MeetingSource
-  private scripted?: ScriptedAgent
+  private board: Lane
+  private teammate?: Lane
+  private timers: NodeJS.Timeout[] = []
+  /** highlighter calls, one at a time so notes arrive in transcript order */
   private fastQueue: Promise<void> = Promise.resolve()
-  private slowTimer?: NodeJS.Timeout
-  private slowRunning = false
-  private lastBoardSegment = -1
-  private pendingAsk?: string
-  private ended = false
+  /** final segments the highlighter has seen: each id is judged once, even if the STT revises it */
+  private judged = new Set<string>()
+  /** final segments each agent had seen at its last successful run */
+  private boardSeen = 0
+  /** notes the board agent had seen: a sticky that landed after its last run still needs sorting */
+  private boardNotesSeen = 0
+  private teammateSeen = 0
+  private lastUnprompted = 0
+  private failures = { highlighter: 0, 'board agent': 0, teammate: 0 }
+  private troubleNotice?: string
+  private greeted = false
+  /** the meeting is ending: no more segments or questions are taken */
+  private closing = false
+  private ending?: Promise<void>
   /** the meeting was deleted: drop any late work instead of touching a room that's gone */
   private gone = false
-  private teammateTimer?: NodeJS.Timeout
-  private teammateRunning = false
-  private lastTeammateSegment = -1
-  private lastUnprompted = 0
-  private teammateAsk?: { from: string; text: string; spoken: boolean }
 
   constructor(
     private mastra: Mastra,
-    private room: Room,
-    private opts: CreateRoomBody,
+    private roomId: string,
+    makeSource: (cb: MeetingCallbacks) => MeetingSource,
+    private scripted?: ScriptedAgent,
   ) {
-    const cb: MeetingCallbacks = {
+    this.source = makeSource({
       onJoined: () => void this.onJoined(),
       onSegment: s => this.onSegment(s),
       onEnded: () => void this.end(),
-      onNotice: notice => rooms.setNotice(this.room.id, notice),
+      onNotice: notice => rooms.setNotice(this.roomId, notice),
+    })
+    // what's already in the room (a restarted meeting) has been judged
+    for (const s of rooms.require(roomId).segments) if (s.final) this.judged.add(s.id)
+    this.boardSeen = this.teammateSeen = this.finals()
+    this.boardNotesSeen = this.notes()
+
+    this.board = new Lane(
+      async ask => {
+        const [finals, notes] = [this.finals(), this.notes()]
+        await this.attempt('board agent', () => runBoardAgent(this.mastra, this.roomId, ask))
+        this.boardSeen = finals
+        this.boardNotesSeen = notes
+      },
+      () => this.finals() > this.boardSeen || this.notes() !== this.boardNotesSeen,
+      ask => log(this.roomId, 'board agent', { event: 'gave up on a question', ask: ask.id }),
+    )
+    if (env.OPENROOM_TEAMMATE === 'on') {
+      this.teammate = new Lane(
+        async ask => {
+          const upTo = this.finals()
+          const posted = await this.attempt('teammate', () =>
+            runTeammate(this.mastra, this.roomId, ask, text => this.source.postChat(text)),
+          )
+          this.teammateSeen = upTo
+          if (posted.length && !ask) this.lastUnprompted = Date.now()
+        },
+        () =>
+          this.finals() >= 4 &&
+          this.finals() > this.teammateSeen &&
+          Date.now() - this.lastUnprompted >= TEAMMATE_QUIET_MS,
+        ask => {
+          // tell the person, instead of "Sent to Claude" and then nothing
+          log(this.roomId, 'teammate', { event: 'gave up on a question', ask: ask.id })
+          if (!this.gone && rooms.get(this.roomId)) {
+            rooms.addSuggestion(this.roomId, {
+              kind: 'answer',
+              title: 'Couldn’t answer that',
+              text: 'Claude ran into a problem answering this. Ask again in a moment.',
+              sources: [],
+              segmentIds: [],
+              askedBy: ask.from,
+              asked: ask.text,
+            })
+          }
+        },
+      )
     }
-    switch (opts.source) {
-      case 'mock':
-        this.source = new MockMeeting(cb, { script: opts.script, speed: opts.speed })
-        break
-      case 'vexa':
-        if (!opts.meetingUrl) throw new Error('A Google Meet link is required')
-        this.source = new VexaMeeting(cb, opts.meetingUrl)
-        break
-      case 'recall':
-        if (!opts.meetingUrl) throw new Error('A Google Meet link is required')
-        this.source = new RecallMeeting(cb, opts.meetingUrl, room.id)
-        break
-      default:
-        throw new Error(`Meeting source "${opts.source}" is not implemented yet`)
-    }
-    if (room.agent === 'scripted') this.scripted = new ScriptedAgent(room.id, opts.speed)
   }
 
-  async start() {
-    await this.scripted?.load(this.opts.script)
-    await this.source.start()
-    if (!this.scripted) this.slowTimer = setInterval(() => void this.runSlowLoop(), SLOW_LOOP_MS)
-    if (!this.scripted && TEAMMATE) this.teammateTimer = setInterval(() => void this.runTeammate(), TEAMMATE_LOOP_MS)
-  }
-
-  async end() {
-    if (this.ended) return
-    this.ended = true
-    clearInterval(this.slowTimer)
-    clearInterval(this.teammateTimer)
-    if (this.scripted) await this.scripted.drain()
-    else await this.runSlowLoop() // one last pass so the board is complete
-    await this.source.stop()
-    if (!this.gone) rooms.setStatus(this.room.id, 'ended')
-  }
-
-  /** The meeting was deleted. Stop the timers; runs already in flight finish quietly. */
-  dispose() {
-    this.gone = true
-    this.ended = true
-    clearInterval(this.slowTimer)
-    clearInterval(this.teammateTimer)
-  }
-
-  /** Someone typed in the board's "Ask Claude" box. */
   /** the meeting bot behind this room (the Recall webhook hands it transcript lines) */
   get meeting() {
     return this.source
   }
 
-  ask(text: string, from: string, selection?: string[]) {
-    this.pendingAsk = selection?.length
-      ? `${from}: ${text}\n(They selected this on the whiteboard and are asking about it:\n${selection.map(s => `  - ${s}`).join('\n')})`
-      : `${from}: ${text}`
-    void this.runSlowLoop()
-    this.teammateAsk = { from, text, spoken: false }
-    void this.runTeammate()
+  async start() {
+    await this.source.start()
+    if (this.source.botId) rooms.setBot(this.roomId, this.source.botId)
+    this.startTimers()
+  }
+
+  /** After a server restart: follow the bot that is still in the call. */
+  async resume() {
+    if (!this.source.resume) throw new Error('this meeting source can’t be picked up again')
+    this.greeted = true // they already have the link
+    await this.source.resume()
+    rooms.setNotice(this.roomId, undefined)
+    rooms.doneWorking(this.roomId)
+    this.startTimers()
+  }
+
+  private startTimers() {
+    if (this.scripted) return
+    this.timers.push(setInterval(() => this.board.kick(), env.OPENROOM_BOARD_MS))
+    if (this.teammate) this.timers.push(setInterval(() => this.teammate?.kick(), env.OPENROOM_TEAMMATE_MS))
+  }
+
+  /** Someone typed in the board's "Ask Claude" box. */
+  ask(text: string, from: string, selection?: string[]): AskResult {
+    if (this.closing) return 'ended'
+    if (this.scripted) return 'replay'
+    return this.queue({ from, text, spoken: false, selection })
+  }
+
+  private queue(ask: Omit<Ask, 'id' | 'attempts'>): AskResult {
+    if (this.board.asks.length >= MAX_ASKS) return 'busy'
+    const id = shortId()
+    // each agent gets its own copy: it decides by its prompt whether the question is its to answer
+    this.board.asks.push({ ...ask, id, attempts: 0 })
+    this.board.kick()
+    if (this.teammate) {
+      this.teammate.asks.push({ ...ask, id, attempts: 0 })
+      this.teammate.kick()
+    }
+    return 'queued'
   }
 
   private async onJoined() {
-    rooms.setNotice(this.room.id, undefined)
-    rooms.setStatus(this.room.id, 'listening')
-    const base = process.env.PUBLIC_BOARD_URL ?? 'http://localhost:3000'
+    if (this.closing) return
+    rooms.setNotice(this.roomId, undefined)
+    rooms.setStatus(this.roomId, 'listening')
+    if (this.greeted) return
+    this.greeted = true
     await this.source.postChat(
-      `Hi, I'm openroom. I'm listening and keeping a live board of this call: ${base}/r/${this.room.id}`,
+      `Hi, I'm openroom. I'm listening and keeping a live board of this call: ${env.PUBLIC_BOARD_URL}/r/${this.roomId}`,
     )
   }
 
   private onSegment(segment: TranscriptSegment) {
-    rooms.upsertSegment(this.room.id, segment)
-    if (!segment.final) return
+    if (this.closing) return
+    rooms.upsertSegment(this.roomId, segment)
+    if (!segment.final || this.judged.has(segment.id)) return
+    this.judged.add(segment.id)
 
     if (this.scripted) return this.scripted.onFinal(segment)
-
-    if (ADDRESSED.test(segment.text)) {
-      this.pendingAsk = `${segment.speaker}: ${segment.text}`
-      void this.runSlowLoop()
-      this.teammateAsk = { from: segment.speaker, text: segment.text, spoken: true }
-      void this.runTeammate()
-    }
-    // Serialize fast-loop calls so notes arrive in transcript order.
-    this.fastQueue = this.fastQueue.then(() => this.runFastLoop(segment)).catch(err =>
-      this.mastra.getLogger()?.error('fast loop failed', { err }),
-    )
+    if (ADDRESSED.test(segment.text)) this.queue({ from: segment.speaker, text: segment.text, spoken: true })
+    this.fastQueue = this.fastQueue.then(() => this.highlightOne(segment))
   }
 
-  // ── fast loop ─────────────────────────────────────────────────────────────
-
-  private async runFastLoop(segment: TranscriptSegment) {
+  private async highlightOne(segment: TranscriptSegment) {
     if (this.gone) return
-    const room = rooms.require(this.room.id)
-    const window = room.segments.filter(s => s.final).slice(-FAST_WINDOW)
-
-    const agent = this.mastra.getAgentById('highlighter')
-    const t0 = Date.now()
-    const res = await agent.generate(
-      [
-        'Recent transcript:',
-        ...window.map(s => `[${s.id}] ${s.speaker}: ${s.text}`),
-        '',
-        `Newest segment to judge: [${segment.id}] ${segment.speaker}: ${segment.text}`,
-        '',
-        'Notes so far:',
-        ...(room.notes.length ? room.notes.map(n => `- ${n.kind}: ${n.value ?? ''} ${n.text}`) : ['(none yet)']),
-      ].join('\n'),
-      {
-        structuredOutput: { schema: HighlighterOutput },
-        providerOptions: anthropicOptions(String((await agent.getModel()).modelId), NOTES_EFFORT),
-      },
-    )
-    logUsage('notes', String((await agent.getModel()).modelId), Date.now() - t0, res.usage as Record<string, unknown>)
-
-    for (const item of res.object?.items ?? []) {
-      // Keep the underline honest: the quote must really be in the segment.
-      const quote = segment.text.includes(item.quote) ? item.quote : segment.text
-      rooms.addNote(this.room.id, { ...item, quote, segmentId: segment.id })
-    }
-    // an open question: the teammate may know (or can look up) the answer
-    if (res.object?.items.some(i => i.kind === 'question')) void this.runTeammate()
-  }
-
-  // ── teammate ──────────────────────────────────────────────────────────────
-
-  private async runTeammate() {
-    if (!TEAMMATE || this.scripted || this.teammateRunning || this.gone) return
-    const room = rooms.require(this.room.id)
-    const finals = room.segments.filter(s => s.final)
-    const newest = finals.length - 1
-    const ask = this.teammateAsk
-    if (!ask) {
-      if (this.ended || finals.length < 4 || newest <= this.lastTeammateSegment) return
-      if (Date.now() - this.lastUnprompted < TEAMMATE_QUIET_MS) return
-    }
-    this.teammateAsk = undefined
-    this.teammateRunning = true
-    this.lastTeammateSegment = newest
-    if (ask) rooms.setHelper(this.room.id, 'thinking')
-
     try {
-      const requestContext = new RequestContext<TeammateRequestContext>()
-      requestContext.set('roomId', this.room.id)
-      requestContext.set('found', new Map())
-      requestContext.set('posted', [])
-      if (ask) {
-        requestContext.set('askedBy', ask.from)
-        requestContext.set('asked', ask.text)
-      }
-
-      // same caching scheme as the board: whole blocks first, changing parts last
-      const from = Math.max(0, Math.floor((finals.length - TEAMMATE_WINDOW) / CHUNK) * CHUNK)
-      const lines = finals.slice(from).map(s => `[${s.id}] ${s.speaker}: ${s.text}`)
-      const blocks: string[] = []
-      for (let i = 0; i < lines.length; i += CHUNK) blocks.push(lines.slice(i, i + CHUNK).join('\n'))
-      const whole = lines.length % CHUNK === 0 ? blocks.length : blocks.length - 1
-
-      const open = room.notes.filter(n => n.kind === 'question' && !n.answer).map(n => `- ${n.text}`)
-      const decided = room.notes.filter(n => n.kind === 'decision').map(n => `- ${n.text}`)
-      const said = room.suggestions.map(
-        s => `- (${s.kind}${s.askedBy ? `, to ${s.askedBy}` : ''}) ${s.title}: ${s.text}`,
-      )
-      const content = [
-        { type: 'text' as const, text: 'Transcript (oldest first):' },
-        ...blocks.map((text, i) => ({ type: 'text' as const, text, ...(i === whole - 1 ? { providerOptions: CACHE } : {}) })),
-        {
-          type: 'text' as const,
-          text: [
-            `Open questions on the board:\n${open.join('\n') || '(none)'}`,
-            `Decisions so far:\n${decided.join('\n') || '(none)'}`,
-            `What you already said in this call:\n${said.join('\n') || '(nothing yet)'}`,
-            `Today: ${new Date().toISOString().slice(0, 10)}`,
-            ask
-              ? `${ask.from} asked you directly${ask.spoken ? ' (out loud, in the call)' : ' (typed on the board)'}: "${ask.text}"`
-              : 'Is there something worth saying right now?',
-          ].join('\n\n'),
-        },
-      ]
-
-      const agent = this.mastra.getAgentById('teammate')
-      const model = String((await agent.getModel()).modelId)
-      const found = requestContext.get('found')
-      const t0 = Date.now()
-      const stream = await agent.stream([{ role: 'user', content }], {
-        requestContext,
-        maxSteps: 6,
-        providerOptions: anthropicOptions(model, TEAMMATE_EFFORT),
-      })
-      const calls: string[] = []
-      for await (const chunk of stream.fullStream) {
-        if (chunk.type === 'tool-call') calls.push(chunk.payload.toolName)
-        if (chunk.type === 'source' && chunk.payload.url) found.set(chunk.payload.url, chunk.payload.title ?? '')
-        if (chunk.type === 'tool-call' && /search/.test(chunk.payload.toolName)) rooms.setHelper(this.room.id, 'searching')
-        if (chunk.type === 'tool-call' && chunk.payload.toolName === 'suggest') rooms.setHelper(this.room.id, 'idle')
-      }
-      logUsage('teammate', model, Date.now() - t0, (await stream.totalUsage) as Record<string, unknown>, calls)
-
-      const posted = requestContext.get('posted')
-      if (posted.length && !ask) this.lastUnprompted = Date.now()
-      // someone asked out loud: they may not be looking at the board, so answer in the call too
-      if (ask?.spoken) {
-        for (const s of posted) {
-          const link = s.sources[0] ? ` (${s.sources[0].url})` : ''
-          await this.source.postChat(`Claude: ${s.title}. ${s.text}${link}`.slice(0, 500))
-        }
-      }
-    } catch (err) {
-      this.mastra.getLogger()?.error('teammate failed', { err })
-    } finally {
-      this.teammateRunning = false
-      if (this.gone || !rooms.get(this.room.id)) return
-      rooms.setHelper(this.room.id, 'idle')
-      // someone asked while it was busy: answer them now
-      if (this.teammateAsk) void this.runTeammate()
+      const { question } = await this.attempt('highlighter', () => highlight(this.mastra, this.roomId, segment))
+      // an open question: the teammate may know (or can look up) the answer
+      if (question) this.teammate?.kick()
+    } catch {
+      // logged by the call; the next sentence goes on
     }
   }
 
-  // ── slow loop ─────────────────────────────────────────────────────────────
-
-  private async runSlowLoop() {
-    if (this.slowRunning || this.scripted || this.gone) return
-    const room = rooms.require(this.room.id)
-    const finals = room.segments.filter(s => s.final)
-    const newest = finals.length - 1
-    if (newest <= this.lastBoardSegment && !this.pendingAsk) return
-
-    this.slowRunning = true
-    const ask = this.pendingAsk
-    this.pendingAsk = undefined
-    this.lastBoardSegment = newest
-    rooms.setStatus(this.room.id, 'thinking')
-
+  /** Run one loop, keeping count of failures in a row: a few and the room is told, one success clears it. */
+  private async attempt<T>(loop: keyof typeof TROUBLE_AFTER, run: () => Promise<T>): Promise<T> {
     try {
-      const requestContext = new RequestContext<BoardRequestContext>()
-      requestContext.set('roomId', this.room.id)
-
-      const { diagram, ...rest } = room.board
-      const board = {
-        ...rest,
-        diagram: {
-          title: diagram.title,
-          nodes: diagram.nodes.map(({ x, y, ...n }) => n),
-          edges: diagram.edges.map(({ points, labelAt, ...e }) => e),
-        },
+      const result = await run()
+      this.failures[loop] = 0
+      if (this.troubleNotice && Object.values(this.failures).every(n => n === 0)) {
+        if (rooms.get(this.roomId)?.notice === this.troubleNotice) rooms.setNotice(this.roomId, undefined)
+        this.troubleNotice = undefined
       }
-      const label = (n: (typeof room.notes)[number]) =>
-        [n.kind, n.value, n.text, n.owner && `owner ${n.owner}`, n.answer && `answered: ${n.answer.text}`]
-          .filter(Boolean)
-          .join(' · ')
-
-      const agent = this.mastra.getAgentById('board-agent')
-      // Stable first, changing last, so the prompt cache can reuse the front:
-      // whole transcript blocks (never change), then the newest block and the
-      // notes, then the board state, today's date and the request.
-      const from = Math.max(0, Math.floor((finals.length - BOARD_WINDOW) / CHUNK) * CHUNK)
-      const lines = finals.slice(from).map(s => `[${s.id}] ${s.speaker}: ${s.text}`)
-      const blocks: string[] = []
-      for (let i = 0; i < lines.length; i += CHUNK) blocks.push(lines.slice(i, i + CHUNK).join('\n'))
-      const whole = lines.length % CHUNK === 0 ? blocks.length : blocks.length - 1
-      const notes = [
-        'Sticky notes on the board (id, kind, text):',
-        ...(room.notes.length ? room.notes.map(n => `- [${n.id}] ${label(n)}`) : ['(none)']),
-      ].join('\n')
-      const content = [
-        { type: 'text' as const, text: 'Transcript (oldest first):' },
-        ...blocks.map((text, i) => ({
-          type: 'text' as const,
-          text,
-          // the last whole block: the part that repeats on the next run
-          ...(i === whole - 1 ? { providerOptions: CACHE } : {}),
-        })),
-        { type: 'text' as const, text: notes, providerOptions: CACHE },
-        {
-          type: 'text' as const,
-          text: [
-            `Board now: ${JSON.stringify(board)}`,
-            `Today: ${new Date().toISOString().slice(0, 10)}`,
-            ask ? `Someone asked you directly: "${ask}"` : 'Update the board if something new happened.',
-          ].join('\n\n'),
-        },
-      ]
-
-      const t0 = Date.now()
-      const stream = await agent.stream([{ role: 'user', content }], {
-        requestContext,
-        maxSteps: 24,
-        providerOptions: anthropicOptions(String((await agent.getModel()).modelId), BOARD_EFFORT),
-      })
-      for await (const chunk of stream.fullStream) {
-        if (chunk.type === 'tool-call') rooms.setStatus(this.room.id, 'drawing')
-      }
-      logUsage('board', String((await agent.getModel()).modelId), Date.now() - t0, (await stream.totalUsage) as Record<string, unknown>)
+      return result
     } catch (err) {
-      this.mastra.getLogger()?.error('slow loop failed', { err })
-    } finally {
-      this.slowRunning = false
-      const now = rooms.get(this.room.id)
-      if (now && now.status !== 'ended') rooms.setStatus(this.room.id, 'listening')
+      if (++this.failures[loop] >= TROUBLE_AFTER[loop] && !this.gone && !this.closing) {
+        const what = { highlighter: 'taking notes', 'board agent': 'drawing the board', teammate: 'answering' }[loop]
+        this.troubleNotice = `Claude is having trouble ${what} (${failureReason(err)})`
+        rooms.setNotice(this.roomId, this.troubleNotice)
+      }
+      throw err
     }
+  }
+
+  private finals() {
+    return rooms.get(this.roomId)?.segments.filter(s => s.final).length ?? 0
+  }
+
+  private notes() {
+    return rooms.get(this.roomId)?.notes.filter(n => !n.dismissed).length ?? 0
+  }
+
+  /**
+   * End the meeting, in this order: stop taking speech and questions, let
+   * work in flight finish, draw the board one last time over the final notes,
+   * leave the call, and only then mark it ended (which is final).
+   */
+  end(): Promise<void> {
+    this.ending ??= this.finish()
+    return this.ending
+  }
+
+  private async finish() {
+    this.close()
+    // every model call has its own deadline; these are a backstop
+    await settle([this.fastQueue, this.scripted?.drain(), this.teammate?.running, this.board.running], TIMEOUT_MS['board agent'] + 5_000)
+    if (!this.scripted && !this.gone) await settle([this.board.last()], TIMEOUT_MS['board agent'] + 5_000)
+    const dropped = (this.teammate?.asks.length ?? 0) + this.board.asks.length
+    if (dropped) log(this.roomId, 'room', { event: 'questions left unanswered at the end', count: dropped })
+    await this.source.stop().catch(err => log(this.roomId, 'room', { event: 'leave failed', error: errorText(err) }))
+    if (this.gone) return
+    // "having trouble" means nothing once it's over
+    if (this.troubleNotice && rooms.get(this.roomId)?.notice === this.troubleNotice) rooms.setNotice(this.roomId, undefined)
+    rooms.setStatus(this.roomId, 'ended')
+    log(this.roomId, 'room', { event: 'ended' })
+    // Claude's last strokes need a moment to land on the canvas, then it leaves the board
+    setTimeout(() => retireClaude(this.roomId), 3_000)
+    controllers.delete(this.roomId)
+  }
+
+  /** Stop taking new work. */
+  private close() {
+    this.closing = true
+    for (const t of this.timers) clearInterval(t)
+    this.board.close()
+    this.teammate?.close()
+  }
+
+  /**
+   * The server is stopping. Either the bot leaves and the meeting ends here,
+   * or (OPENROOM_SHUTDOWN_BOTS=stay) it stays in the call and the next server
+   * picks it up (mastra/boot.ts). A replay can't be picked up, so it ends.
+   */
+  async shutdown() {
+    this.close()
+    const stay = env.OPENROOM_SHUTDOWN_BOTS === 'stay' && Boolean(this.source.resume) && Boolean(this.source.botId)
+    if (stay) {
+      rooms.setNotice(this.roomId, 'The server is restarting · Claude will be back in a moment')
+      log(this.roomId, 'room', { event: 'shutdown, bot stays in the call' })
+      return
+    }
+    await this.source.stop().catch(() => {})
+    rooms.setNotice(this.roomId, 'Stopped when the server restarted')
+    rooms.setStatus(this.roomId, 'ended')
+    log(this.roomId, 'room', { event: 'shutdown, meeting ended' })
+  }
+
+  /** A start that failed: stop whatever this attempt started (a bot it created leaves the call). */
+  async abort() {
+    this.gone = true
+    this.close()
+    await this.source.stop().catch(() => {})
+  }
+
+  /** The meeting was deleted. Stop the timers; runs already in flight finish quietly. */
+  dispose() {
+    this.gone = true
+    this.close()
   }
 }
 
 const controllers = new Map<string, RoomController>()
 
-export async function openRoom(mastra: Mastra, body: CreateRoomBody) {
-  // a real call: Recall when it's set up (fast, accurate), else Vexa
-  if (body.source !== 'mock') body = { ...body, source: recallConfigured() ? 'recall' : 'vexa' }
-  const scripted = body.source === 'mock' && (body.agent === 'scripted' || !process.env.ANTHROPIC_API_KEY)
-  if (scripted && body.agent !== 'scripted') {
-    console.warn('[openroom] No ANTHROPIC_API_KEY: replaying the scripted agent run for this mock meeting.')
+export const getController = (roomId: string) => controllers.get(roomId)
+export const liveControllers = () => [...controllers.values()]
+
+/** How to start a room's meeting source, checked before anything is created. */
+async function prepare(body: CreateRoomBody, hasKey: boolean) {
+  if (body.source === 'mock') {
+    const lines = await loadScript(body.script)
+    const scripted = body.agent === 'scripted' || !hasKey
+    if (scripted && body.agent !== 'scripted') {
+      console.warn('[openroom] No ANTHROPIC_API_KEY: replaying the scripted agent run for this mock meeting.')
+    }
+    const agent = scripted ? await ScriptedAgent.load(body.script) : undefined
+    return {
+      source: 'mock' as const,
+      agent,
+      makeSource: (_roomId: string) => (cb: MeetingCallbacks) => new MockMeeting(cb, lines, body.speed),
+    }
   }
-  const room = rooms.create({
-    title: body.title,
-    meetingUrl: body.meetingUrl,
-    source: body.source,
-    agent: scripted ? 'scripted' : 'live',
-  })
-  // the shared whiteboard, with Claude on it
-  openCanvas(room.id)
-  const controller = new RoomController(mastra, room, body)
-  controllers.set(room.id, controller)
-  await controller.start()
-  return room
+  // a real call: the bot the server is set to use; else the one asked for, if it's set up; else the only one set up
+  const requested = body.source
+  const configured = (kind: 'recall' | 'vexa') => (kind === 'recall' ? Boolean(env.RECALL_API_KEY) : Boolean(env.VEXA_API_URL))
+  const kind = env.OPENROOM_MEETING_BOT ?? (configured(requested) ? requested : meetingBot())
+  if (!kind) throw new StartError('No meeting bot is set up on the server (RECALL_API_KEY or VEXA_API_URL)', 503)
+  if (!hasKey) throw new StartError('Claude isn’t set up on the server (ANTHROPIC_API_KEY)', 503)
+  const url = body.meetingUrl
+  if (!url) throw new StartError('A Google Meet link is required')
+  return {
+    source: kind,
+    agent: undefined,
+    makeSource: (roomId: string) => (cb: MeetingCallbacks) =>
+      kind === 'recall' ? new RecallMeeting(cb, url, roomId) : new VexaMeeting(cb, url, roomId),
+  }
 }
 
-export const getController = (roomId: string) => controllers.get(roomId)
+/**
+ * Start a meeting. Everything that can be checked is checked first; if
+ * anything fails after the room exists, all of it is undone (controller,
+ * bot, canvas, saved room), so a failed start leaves nothing behind.
+ */
+export async function openRoom(mastra: Mastra, body: CreateRoomBody) {
+  const plan = await prepare(body, Boolean(env.ANTHROPIC_API_KEY))
+  const room = rooms.create({
+    title: body.title || 'Untitled meeting',
+    meetingUrl: body.meetingUrl,
+    source: plan.source,
+    agent: plan.agent ? 'scripted' : 'live',
+  })
+  let controller: RoomController | undefined
+  try {
+    // the shared whiteboard, with Claude on it
+    openCanvas(room.id)
+    controller = new RoomController(mastra, room.id, plan.makeSource(room.id), plan.agent?.(room.id, body.speed))
+    controllers.set(room.id, controller)
+    await controller.start()
+    log(room.id, 'room', { event: 'started', source: plan.source, agent: room.agent })
+    return room
+  } catch (err) {
+    log(room.id, 'room', { event: 'start failed', error: errorText(err) })
+    await controller?.abort()
+    controllers.delete(room.id)
+    closeCanvas(room.id)
+    rooms.delete(room.id)
+    throw err
+  }
+}
+
+/**
+ * After a restart: a meeting that was live gets a controller again, following
+ * the same bot. If that isn't possible (a replay, an unknown bot, a bot that
+ * left meanwhile), the meeting ends with a notice saying why.
+ */
+export async function reattachRoom(mastra: Mastra, room: Room) {
+  let controller: RoomController | undefined
+  try {
+    if (room.source === 'mock') throw new Error('a replay can’t be picked up again')
+    if (!room.meetingUrl || !room.botId) throw new Error('no saved bot to follow')
+    const { meetingUrl, botId } = room
+    const make = (cb: MeetingCallbacks): MeetingSource =>
+      room.source === 'recall' ? new RecallMeeting(cb, meetingUrl, room.id, botId) : new VexaMeeting(cb, meetingUrl, room.id)
+    controller = new RoomController(mastra, room.id, make)
+    controllers.set(room.id, controller)
+    await controller.resume()
+    openCanvas(room.id)
+    log(room.id, 'room', { event: 'picked up after restart', source: room.source })
+  } catch (err) {
+    controller?.dispose()
+    controllers.delete(room.id)
+    rooms.setNotice(room.id, 'Stopped when the server restarted')
+    rooms.setStatus(room.id, 'ended')
+    log(room.id, 'room', { event: 'interrupted by restart', reason: errorText(err) })
+  }
+}
 
 /** Forget a deleted meeting's controller so nothing runs against it again. */
 export function closeRoom(roomId: string) {

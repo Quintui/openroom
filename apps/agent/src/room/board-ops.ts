@@ -43,7 +43,7 @@ export const boardOps = {
 
   group_notes: op({
     description:
-      'Sort sticky notes into labelled columns inside a titled frame. Use it when someone asks to sort, rank, group or cluster stickies, or when a brainstorm has produced 5 or more ideas that clearly fall into groups. Use only note ids from the notes list; unknown ids are dropped. Reuse a cluster id to re-sort it. A note can only be in one cluster, so sorting it here takes it out of any other.',
+      'Sort sticky notes into labelled columns inside a titled frame. Use it when someone asks to sort, rank, group or cluster stickies, or when a brainstorm has produced 5 or more ideas that clearly fall into groups. Use only note ids from the notes list, each in one column only. Reuse a cluster id to re-sort it. A note can only be in one cluster, so sorting it here takes it out of any other.',
     input: z.object({
       id: kebab.describe('e.g. "launch-risks"'),
       title: z.string().describe('3–6 words, e.g. "Launch risks, easiest first"'),
@@ -53,19 +53,26 @@ export const boardOps = {
         .max(5),
     }),
     apply: (room, cluster) => {
-      const known = new Set(room.notes.map(n => n.id))
-      const columns = cluster.columns.map(c => ({ ...c, noteIds: c.noteIds.filter(id => known.has(id)) }))
-      const placed = new Set(columns.flatMap(c => c.noteIds))
-      if (!placed.size) throw new Error('group_notes: none of those note ids exist')
+      // check everything before changing anything, so "Sorted…" is only ever said when it's true
+      const onBoard = new Set(room.notes.filter(note => !note.dismissed).map(note => note.id))
+      const ids = cluster.columns.flatMap(column => column.noteIds)
+      const unknown = [...new Set(ids.filter(id => !onBoard.has(id)))]
+      if (unknown.length) {
+        throw new Error(`group_notes: ${unknown.join(', ')} ${unknown.length === 1 ? 'is' : 'are'} not on the board (unknown or deleted). Use ids from the notes list.`)
+      }
+      const twice = ids.filter((id, i) => ids.indexOf(id) !== i)
+      if (twice.length) throw new Error(`group_notes: ${[...new Set(twice)].join(', ')} appear in more than one column. Put each note in one column.`)
+      const placed = new Set(ids)
+      if (!placed.size) throw new Error('group_notes: every column is empty. Put at least one note id in a column.')
       // a note lives in one cluster: take it out of the others
       const others = room.board.clusters
-        .filter(c => c.id !== cluster.id)
-        .map(c => ({ ...c, columns: c.columns.map(col => ({ ...col, noteIds: col.noteIds.filter(id => !placed.has(id)) })) }))
-        .filter(c => c.columns.some(col => col.noteIds.length))
-      const existed = room.board.clusters.some(c => c.id === cluster.id)
-      room.board.clusters = [...others, { ...cluster, columns }]
+        .filter(other => other.id !== cluster.id)
+        .map(other => ({ ...other, columns: other.columns.map(col => ({ ...col, noteIds: col.noteIds.filter(id => !placed.has(id)) })) }))
+        .filter(other => other.columns.some(col => col.noteIds.length))
+      const existed = room.board.clusters.some(other => other.id === cluster.id)
+      room.board.clusters = [...others, cluster]
       return {
-        text: `${existed ? 'Re-sorted' : 'Sorted'} ${placed.size} notes into ${columns.map(c => c.label).join(' · ')}`,
+        text: `${existed ? 'Re-sorted' : 'Sorted'} ${placed.size} notes into ${cluster.columns.map(column => column.label).join(' · ')}`,
         target: 'cluster',
         refs: [cluster.id],
       }
@@ -77,7 +84,7 @@ export const boardOps = {
     input: z.object({ id: z.string().describe('id of an existing cluster') }),
     apply: (room, { id }) => {
       const before = room.board.clusters.length
-      room.board.clusters = room.board.clusters.filter(c => c.id !== id)
+      room.board.clusters = room.board.clusters.filter(cluster => cluster.id !== id)
       return before === room.board.clusters.length ? null : { text: 'Put the sorted notes back', target: 'cluster', refs: [id] }
     },
   }),
@@ -96,7 +103,7 @@ export const boardOps = {
     }),
     apply: (room, node) => {
       const nodes = room.board.diagram.nodes
-      const i = nodes.findIndex(n => n.id === node.id)
+      const i = nodes.findIndex(existing => existing.id === node.id)
       if (i === -1) {
         nodes.push(node)
         return { text: `Added ${node.label} to the diagram`, target: 'diagram', refs: [node.id] }
@@ -110,7 +117,8 @@ export const boardOps = {
   }),
 
   connect: op({
-    description: 'Draw an arrow between two existing diagram nodes (add them with upsert_node first; an unknown id is an error). The same from/to pair again updates its label.',
+    description:
+      'Draw an arrow between two different existing diagram nodes (add them with upsert_node first; an unknown id is an error). The same from/to pair again updates its label.',
     input: z.object({
       from: z.string().describe('id of the node the arrow starts at'),
       to: z.string().describe('id of the node the arrow points to'),
@@ -118,18 +126,19 @@ export const boardOps = {
     }),
     apply: (room, { from, to, label }) => {
       const { nodes, edges } = room.board.diagram
-      const a = nodes.find(n => n.id === from)
-      const b = nodes.find(n => n.id === to)
-      if (!a || !b) throw new Error(`connect: unknown node ${!a ? from : to}`)
+      if (from === to) throw new Error(`connect: an arrow needs two different nodes, but from and to are both "${from}"`)
+      const start = nodes.find(node => node.id === from)
+      const end = nodes.find(node => node.id === to)
+      if (!start || !end) throw new Error(`connect: unknown node ${!start ? from : to}`)
       const id = `${from}->${to}`
-      const existing = edges.find(e => e.id === id)
+      const existing = edges.find(edge => edge.id === id)
       if (existing) {
         if (existing.label === label) return null
         existing.label = label
-        return { text: `Relabelled ${a.label} → ${b.label}`, target: 'diagram', refs: [from, to] }
+        return { text: `Relabelled ${start.label} → ${end.label}`, target: 'diagram', refs: [from, to] }
       }
       edges.push({ id, from, to, label })
-      return { text: `Connected ${a.label} → ${b.label}`, target: 'diagram', refs: [from, to] }
+      return { text: `Connected ${start.label} → ${end.label}`, target: 'diagram', refs: [from, to] }
     },
   }),
 
@@ -137,11 +146,11 @@ export const boardOps = {
     description: 'Remove the arrow between two diagram nodes (e.g. when a new step goes in between).',
     input: z.object({ from: z.string().describe('node id'), to: z.string().describe('node id') }),
     apply: (room, { from, to }) => {
-      const d = room.board.diagram
-      const before = d.edges.length
-      d.edges = d.edges.filter(e => e.id !== `${from}->${to}`)
-      if (before === d.edges.length) return null
-      const label = (id: string) => d.nodes.find(n => n.id === id)?.label ?? id
+      const diagram = room.board.diagram
+      const before = diagram.edges.length
+      diagram.edges = diagram.edges.filter(edge => edge.id !== `${from}->${to}`)
+      if (before === diagram.edges.length) return null
+      const label = (id: string) => diagram.nodes.find(node => node.id === id)?.label ?? id
       return { text: `Removed the arrow ${label(from)} → ${label(to)}`, target: 'diagram', refs: [from, to] }
     },
   }),
@@ -150,11 +159,11 @@ export const boardOps = {
     description: 'Remove a diagram node (and its arrows) that was rejected or is no longer relevant.',
     input: z.object({ id: z.string().describe('id of an existing node') }),
     apply: (room, { id }) => {
-      const d = room.board.diagram
-      const node = d.nodes.find(n => n.id === id)
+      const diagram = room.board.diagram
+      const node = diagram.nodes.find(existing => existing.id === id)
       if (!node) return null
-      d.nodes = d.nodes.filter(n => n.id !== id)
-      d.edges = d.edges.filter(e => e.from !== id && e.to !== id)
+      diagram.nodes = diagram.nodes.filter(existing => existing.id !== id)
+      diagram.edges = diagram.edges.filter(edge => edge.from !== id && edge.to !== id)
       return { text: `Removed ${node.label} from the diagram`, target: 'diagram' }
     },
   }),
@@ -183,21 +192,31 @@ export const boardOps = {
         .array(
           z.object({
             criterion: z.string().describe('1–3 words'),
-            cells: z.array(z.string().describe('2–6 words')).describe('one per option, in the same order as options'),
+            cells: z.array(z.string().describe('2–6 words')).describe('exactly one per option, in the same order as options'),
           }),
         )
         .max(6),
       segmentIds: z.array(z.string()).describe('Transcript segment ids that support this comparison'),
+    }).superRefine((cmp, ctx) => {
+      // the board draws one column per option: an extra cell would land outside the frame
+      cmp.rows.forEach((row, i) => {
+        if (row.cells.length === cmp.options.length) return
+        ctx.addIssue({
+          code: 'custom',
+          path: ['rows', i, 'cells'],
+          message: `Row "${row.criterion}" has ${row.cells.length} cells but there are ${cmp.options.length} options (${cmp.options.map(option => option.label).join(', ')}). Give exactly one cell per option, in the same order.`,
+        })
+      })
     }),
     apply: (room, cmp) => {
       const list = room.board.comparisons
-      const i = list.findIndex(c => c.id === cmp.id)
-      const chosen = cmp.options.find(o => o.chosen)
+      const i = list.findIndex(existing => existing.id === cmp.id)
+      const chosen = cmp.options.find(option => option.chosen)
       if (i === -1) {
         list.push(cmp)
-        return { text: `Started comparing ${cmp.options.map(o => o.label).join(' vs ')}`, target: 'comparison', refs: [cmp.id] }
+        return { text: `Started comparing ${cmp.options.map(option => option.label).join(' vs ')}`, target: 'comparison', refs: [cmp.id] }
       }
-      const wasChosen = list[i].options.find(o => o.chosen)
+      const wasChosen = list[i].options.find(option => option.chosen)
       list[i] = cmp
       if (chosen && chosen.label !== wasChosen?.label) return { text: `Marked ${chosen.label} as the choice`, target: 'comparison', refs: [cmp.id] }
       return { text: `Updated the comparison “${cmp.title}”`, target: 'comparison', refs: [cmp.id] }
@@ -209,7 +228,7 @@ export const boardOps = {
     input: z.object({ id: z.string().describe('id of an existing comparison') }),
     apply: (room, { id }) => {
       const before = room.board.comparisons.length
-      room.board.comparisons = room.board.comparisons.filter(c => c.id !== id)
+      room.board.comparisons = room.board.comparisons.filter(comparison => comparison.id !== id)
       return before === room.board.comparisons.length ? null : { text: 'Removed a comparison', target: 'comparison' }
     },
   }),
@@ -225,13 +244,13 @@ export const boardOps = {
       owner: z.string().optional().describe('Who it\'s on, if someone was named'),
       segmentId: z.string().describe('Transcript segment id where the date was mentioned'),
     }),
-    apply: (room, m) => {
+    apply: (room, milestone) => {
       const list = room.board.milestones
-      const i = list.findIndex(x => x.id === m.id)
-      if (i === -1) list.push(m)
-      else list[i] = m
+      const i = list.findIndex(existing => existing.id === milestone.id)
+      if (i === -1) list.push(milestone)
+      else list[i] = milestone
       list.sort((a, b) => a.order - b.order)
-      return { text: `${i === -1 ? 'Added' : 'Moved'} ${m.date}: ${m.text} on the timeline`, target: 'timeline', refs: [m.id] }
+      return { text: `${i === -1 ? 'Added' : 'Moved'} ${milestone.date}: ${milestone.text} on the timeline`, target: 'timeline', refs: [milestone.id] }
     },
   }),
 
@@ -240,7 +259,7 @@ export const boardOps = {
     input: z.object({ id: z.string().describe('id of an existing milestone') }),
     apply: (room, { id }) => {
       const before = room.board.milestones.length
-      room.board.milestones = room.board.milestones.filter(m => m.id !== id)
+      room.board.milestones = room.board.milestones.filter(milestone => milestone.id !== id)
       return before === room.board.milestones.length ? null : { text: 'Removed a milestone', target: 'timeline' }
     },
   }),
@@ -253,8 +272,8 @@ export const boardOps = {
       segmentId: z.string().describe('Segment where it was answered'),
     }),
     apply: (room, { noteId, answer, segmentId }) => {
-      const note = room.notes.find(n => n.id === noteId && n.kind === 'question')
-      if (!note) throw new Error(`resolve_question: no open question ${noteId}`)
+      const note = room.notes.find(n => n.id === noteId && n.kind === 'question' && !n.dismissed)
+      if (!note) throw new Error(`resolve_question: no open question ${noteId} on the board`)
       note.answer = { text: answer, segmentId }
       return { text: 'Marked a question as answered', target: 'notes', refs: [note.id], notes: [note] }
     },

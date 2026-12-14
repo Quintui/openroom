@@ -1,14 +1,15 @@
 'use client'
 
 import { useEffect, useReducer, useState } from 'react'
-import type { Room, RoomEvent } from '@openroom/shared'
+import type { z } from 'zod'
+import type { CreateRoomBody, Room, RoomEvent } from '@openroom/shared'
 
 // same origin: next.config.ts forwards /api/rooms to the agent server
 export const AGENT_URL = '/api'
 
 function reduce(room: Room | null, event: RoomEvent): Room | null {
   if (event.type === 'snapshot') return event.room
-  if (!room) return room
+  if (event.type === 'deleted' || !room) return null
   switch (event.type) {
     case 'segment': {
       const segments = room.segments.filter(s => s.id !== event.segment.id)
@@ -40,45 +41,120 @@ function reduce(room: Room | null, event: RoomEvent): Room | null {
   }
 }
 
-/** Live room state from the agent server (Server-Sent Events; the browser reconnects on its own). */
+/** Send this tab to the sign-in page, coming back here afterwards. */
+export function signInAgain() {
+  location.assign(`/login?next=${encodeURIComponent(location.pathname + location.search)}`)
+}
+
+/**
+ * Live room state from the agent server (Server-Sent Events).
+ *
+ * The browser reconnects a dropped stream on its own; `online` is false
+ * meanwhile. When the server refuses the stream for good, one plain request
+ * says why: signed out (go to sign-in), no such room (`gone: 'missing'`), or
+ * anything else (try again, waiting longer each time). A room deleted while
+ * open sends `deleted` (`gone: 'deleted'`).
+ */
 export function useRoom(roomId: string) {
   const [room, dispatch] = useReducer(reduce, null)
-  const [missing, setMissing] = useState(false)
+  const [online, setOnline] = useState(true)
+  const [gone, setGone] = useState<'missing' | 'deleted' | null>(null)
 
   useEffect(() => {
-    let seen = false
-    const source = new EventSource(`${AGENT_URL}/rooms/${roomId}/events`)
-    source.onmessage = e => {
-      seen = true
-      dispatch(JSON.parse(e.data) as RoomEvent)
+    let source: EventSource | null = null
+    let retry: ReturnType<typeof setTimeout> | undefined
+    let attempt = 0
+    let stopped = false
+
+    const connect = () => {
+      source = new EventSource(`${AGENT_URL}/rooms/${roomId}/events`)
+      source.onopen = () => {
+        attempt = 0
+        setOnline(true)
+      }
+      source.onmessage = e => {
+        const event: RoomEvent = JSON.parse(e.data)
+        dispatch(event)
+        if (event.type === 'deleted') {
+          stopped = true
+          source?.close()
+          setGone('deleted')
+        }
+      }
+      source.onerror = () => {
+        if (stopped) return
+        setOnline(false)
+        if (source?.readyState === EventSource.CLOSED) void why()
+      }
     }
-    // a 404 closes the stream for good: the room doesn't exist (or the server restarted)
-    source.onerror = () => {
-      if (!seen && source.readyState === EventSource.CLOSED) setMissing(true)
+
+    const why = async () => {
+      source?.close()
+      const status = await fetch(`${AGENT_URL}/rooms/${roomId}`).then(
+        r => r.status,
+        () => 0,
+      )
+      if (stopped) return
+      if (status === 401) return signInAgain()
+      if (status === 404) {
+        stopped = true
+        return setGone('missing')
+      }
+      retry = setTimeout(connect, Math.min(30_000, 1000 * 2 ** attempt++))
     }
-    return () => source.close()
+
+    connect()
+    return () => {
+      stopped = true
+      clearTimeout(retry)
+      source?.close()
+    }
   }, [roomId])
 
-  return { room, missing }
+  return { room, online, gone }
 }
 
-/** Ask from the board. `selection` describes what the person selected on the whiteboard ("about this"). */
-export async function askClaude(roomId: string, text: string, selection?: string[]) {
-  const res = await fetch(`${AGENT_URL}/rooms/${roomId}/ask`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text, from: 'Board', selection }),
-  })
-  if (!res.ok) throw new Error(`Ask failed (${res.status})`)
+/** Turn a failed request into one short sentence someone can act on. */
+async function failure(res: Response, fallback: string) {
+  const body = await res.json().catch(() => ({}))
+  if (res.status === 401) {
+    signInAgain()
+    return new Error('Your session expired. Sign in again.')
+  }
+  // the agent answers { error: 'sentence' }, or zod's issues for a bad request
+  const said = typeof body.error === 'string' ? body.error : body.error?.[0]?.message
+  return new Error(typeof said === 'string' && said ? said : fallback)
 }
 
-export async function createRoom(body: Record<string, unknown>): Promise<{ id: string; url: string }> {
-  const res = await fetch(`${AGENT_URL}/rooms`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  })
-  const json = await res.json().catch(() => ({}))
-  if (!res.ok) throw new Error(typeof json.error === 'string' ? json.error : `Could not start (${res.status})`)
-  return json
+async function post(path: string, body?: unknown) {
+  try {
+    return await fetch(`${AGENT_URL}${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    })
+  } catch {
+    throw new Error('Couldn’t reach the server. Check your connection.')
+  }
+}
+
+type Ask = { text: string; from?: string; selection?: string[] }
+
+/** Ask Claude. `selection` is the text of what the person selected on the board ("about this"). */
+export async function askClaude(roomId: string, ask: Ask) {
+  const res = await post(`/rooms/${roomId}/ask`, { ...ask, from: ask.from || undefined })
+  if (res.status === 400) throw new Error('That’s too long to send. Shorten it and try again.')
+  if (!res.ok) throw await failure(res, 'Couldn’t send. Try again.')
+}
+
+/** End a live meeting: the bot leaves the call and the board stays as it is. */
+export async function endMeeting(roomId: string) {
+  const res = await post(`/rooms/${roomId}/end`)
+  if (!res.ok) throw await failure(res, 'Couldn’t end the meeting. Try again.')
+}
+
+export async function createRoom(body: z.input<typeof CreateRoomBody>): Promise<{ id: string; url: string }> {
+  const res = await post('/rooms', body)
+  if (!res.ok) throw await failure(res, `Couldn’t start (${res.status}). Try again.`)
+  return res.json()
 }

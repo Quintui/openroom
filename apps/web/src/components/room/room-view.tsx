@@ -6,16 +6,20 @@ import Link from 'next/link'
 import type { Note, Room } from '@openroom/shared'
 import { FileText, PanelsTopLeft } from 'lucide-react'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { MeetingNotes } from './meeting-notes'
-import { BoardSummary } from './board-summary'
-import { cn } from '@/lib/utils'
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
+import { liveNotes } from '@/lib/format'
+import { useName } from '@/lib/name'
 import { useRoom } from '@/lib/use-room'
+import { cn } from '@/lib/utils'
+import { BoardSummary } from './board-summary'
 import { FocusProvider, useFocus, type BoardApi } from './focus'
+import { MeetingNotes } from './meeting-notes'
+import { NameDialog } from './name-dialog'
 import { RoomHeader } from './room-header'
 import { TranscriptPanel } from './transcript-panel'
+import type { BoardState } from './whiteboard/whiteboard'
 
 // tldraw needs the browser
 const Whiteboard = dynamic(() => import('./whiteboard/whiteboard'), {
@@ -23,14 +27,18 @@ const Whiteboard = dynamic(() => import('./whiteboard/whiteboard'), {
   loading: () => <div className="canvas-dots flex-1" />,
 })
 
-export function RoomView({ roomId }: { roomId: string }): React.JSX.Element {
-  const { room, missing }: ReturnType<typeof useRoom> = useRoom(roomId)
-  if (missing) {
+export function RoomView({ roomId }: { roomId: string }) {
+  const { room, online, gone } = useRoom(roomId)
+  if (gone) {
     return (
       <Empty className="canvas-dots min-h-dvh">
         <EmptyHeader>
-          <EmptyTitle>Board unavailable</EmptyTitle>
-          <EmptyDescription>Check the link or find a saved meeting in your workspace.</EmptyDescription>
+          <EmptyTitle>{gone === 'deleted' ? 'This meeting was deleted' : 'Board unavailable'}</EmptyTitle>
+          <EmptyDescription>
+            {gone === 'deleted'
+              ? 'Someone deleted it from the workspace. Its notes and board are gone.'
+              : 'Check the link or find a saved meeting in your workspace.'}
+          </EmptyDescription>
         </EmptyHeader>
         <Button asChild>
           <Link href="/">Back to meetings</Link>
@@ -55,35 +63,72 @@ export function RoomView({ roomId }: { roomId: string }): React.JSX.Element {
       </div>
     )
   }
-  return <Workspace room={room} />
+  return <Workspace room={room} online={online} />
 }
 
-// Mounted only after the browser receives its first room snapshot.
-function Workspace({ room }: { room: Room }): React.JSX.Element {
-  const [panelOpen, setPanelOpen]: [boolean, (value: boolean) => void] = useState(
-    (): boolean => window.matchMedia('(min-width: 1024px)').matches,
-  )
-  const [artifact, setArtifact]: [string, (value: string) => void] = useState('board')
-  const [feed, setFeed]: [string, (value: string) => void] = useState('transcript')
+type Artifact = 'board' | 'notes'
+type Feed = 'transcript' | 'claude'
 
-  function ask(): void {
+const narrow = () => window.matchMedia('(max-width: 1023px)').matches
+
+// Mounted only after the browser receives its first room snapshot.
+function Workspace({ room, online }: { room: Room; online: boolean }) {
+  const [panelOpen, setPanelOpen] = useState(() => !narrow())
+  const [artifact, setArtifact] = useState<Artifact>('board')
+  const [feed, setFeed] = useState<Feed>('transcript')
+  const [board, setBoard] = useState<BoardState>('loading')
+  const [renaming, setRenaming] = useState(false)
+  const name = useName()
+  // what had keyboard focus before "Show source" opened the panel
+  const opener = useRef<HTMLElement | null>(null)
+
+  // no asking Claude once the meeting is over, or in a scripted replay
+  const askable = room.status !== 'ended' && room.agent !== 'scripted'
+  const notes = liveNotes(room.notes)
+
+  function ask() {
     setPanelOpen(true)
     setFeed('claude')
-    requestAnimationFrame((): void => document.getElementById('meeting-ask')?.focus())
+    requestAnimationFrame(() => document.getElementById('meeting-ask')?.focus())
+  }
+
+  function showTranscript(open: boolean) {
+    setFeed('transcript')
+    if (open && !panelOpen) {
+      opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+      setPanelOpen(true)
+    }
+  }
+
+  function closePanel() {
+    setPanelOpen(false)
+    const back = opener.current
+    opener.current = null
+    if (back?.isConnected) requestAnimationFrame(() => back.focus())
   }
 
   return (
     <FocusProvider
-      showBoard={(): void => {
+      showBoard={() => {
         setArtifact('board')
-        if (window.matchMedia('(max-width: 1023px)').matches) setPanelOpen(false)
+        if (narrow()) setPanelOpen(false)
       }}
-      showTranscript={(): void => setFeed('transcript')}
+      showTranscript={showTranscript}
     >
       <div className="flex h-dvh flex-col overflow-hidden">
-        <RoomHeader room={room} panelOpen={panelOpen} togglePanel={(): void => setPanelOpen(!panelOpen)} />
+        <RoomHeader
+          room={room}
+          reconnecting={!online || board === 'offline'}
+          panelOpen={panelOpen}
+          togglePanel={() => (panelOpen ? closePanel() : setPanelOpen(true))}
+          rename={() => setRenaming(true)}
+        />
         <div className="relative flex min-h-0 flex-1">
-          <Tabs value={artifact} onValueChange={setArtifact} className="min-w-0 flex-1 gap-0">
+          <Tabs
+            value={artifact}
+            onValueChange={v => setArtifact(v === 'notes' ? 'notes' : 'board')}
+            className="min-w-0 flex-1 gap-0"
+          >
             <div className="flex h-14 shrink-0 items-center gap-3 border-b px-3 sm:px-5">
               <TabsList aria-label="Meeting views">
                 <TabsTrigger value="board">
@@ -95,7 +140,7 @@ function Workspace({ room }: { room: Room }): React.JSX.Element {
                   Notes
                 </TabsTrigger>
               </TabsList>
-              <BoardSummary room={room} />
+              <BoardSummary topics={room.board.topics} notes={notes} />
             </div>
             <div className="relative isolate min-h-0 flex-1">
               <TabsContent
@@ -103,10 +148,17 @@ function Workspace({ room }: { room: Room }): React.JSX.Element {
                 forceMount
                 className="absolute inset-0 flex data-[state=inactive]:invisible data-[state=inactive]:flex data-[state=inactive]:opacity-0"
               >
-                <Whiteboard room={room} onAsk={ask} />
+                <Whiteboard
+                  roomId={room.id}
+                  ended={room.status === 'ended'}
+                  askable={askable}
+                  name={name ?? ''}
+                  onAsk={ask}
+                  onState={setBoard}
+                />
               </TabsContent>
               <TabsContent value="notes" className="absolute inset-0 overflow-y-auto bg-background">
-                <MeetingNotes room={room} />
+                <MeetingNotes room={room} notes={notes} />
               </TabsContent>
             </div>
           </Tabs>
@@ -116,12 +168,30 @@ function Workspace({ room }: { room: Room }): React.JSX.Element {
               'absolute inset-y-0 right-0 z-20 flex w-full max-w-100 shrink-0 lg:static lg:w-[clamp(22rem,28vw,25rem)]',
               !panelOpen && 'hidden',
             )}
+            onKeyDown={e => {
+              if (e.key === 'Escape' && narrow()) closePanel()
+            }}
           >
-            <TranscriptPanel room={room} visible={panelOpen} feed={feed} setFeed={setFeed} />
+            <TranscriptPanel
+              room={room}
+              notes={notes}
+              askable={askable}
+              name={name ?? ''}
+              visible={panelOpen}
+              feed={feed}
+              setFeed={setFeed}
+              onClose={closePanel}
+            />
           </div>
         </div>
-        {panelOpen && artifact === 'board' && feed === 'transcript' && <FlyingQuotes notes={room.notes} />}
+        {/* only when the board and the transcript are side by side */}
+        {panelOpen && !narrow() && artifact === 'board' && feed === 'transcript' && <FlyingQuotes notes={notes} />}
       </div>
+      <NameDialog
+        open={name === null || renaming}
+        current={name ?? ''}
+        onDone={() => setRenaming(false)}
+      />
     </FocusProvider>
   )
 }
@@ -137,11 +207,12 @@ function FlyingQuotes({ notes }: { notes: Note[] }) {
 
   useEffect(() => {
     if (seen.current === null) {
-      seen.current = new Set(notes.map((n) => n.id))
+      seen.current = new Set(notes.map(n => n.id))
       return
     }
-    const fresh = notes.filter((n) => !seen.current!.has(n.id))
-    for (const n of fresh) seen.current.add(n.id)
+    const known = seen.current
+    const fresh = notes.filter(n => !known.has(n.id))
+    for (const n of fresh) known.add(n.id)
     if (!fresh.length || matchMedia('(prefers-reduced-motion: reduce)').matches) return
     requestAnimationFrame(() => fresh.forEach((n, i) => setTimeout(() => fly(n, boardApi.current), i * 160)))
   }, [notes, boardApi])

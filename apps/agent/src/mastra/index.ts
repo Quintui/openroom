@@ -1,24 +1,22 @@
 import { Mastra } from '@mastra/core'
+import { env } from '../env.ts'
 import { boardAgent } from './agents/board-agent.ts'
 import { highlighter } from './agents/highlighter.ts'
 import { teammate } from './agents/teammate.ts'
-import { routes } from './routes.ts'
-import { startCanvasServer } from '../canvas/server.ts'
-import { rooms } from '../room/store.ts'
-
-// meetings saved before the last restart
-rooms.load()
-
-// One meeting's late async work failing must never take the other meetings down with it.
-process.on('unhandledRejection', err => console.error('[openroom] unhandled rejection', err))
-// the shared whiteboard (tldraw sync), next to the API
-startCanvasServer()
+import { boot } from './boot.ts'
+import { requireAgentToken, routes } from './routes.ts'
 
 export const mastra = new Mastra({
   agents: { highlighter, boardAgent, teammate },
   server: {
-    port: Number(process.env.PORT ?? 4111),
-    cors: { origin: '*', allowMethods: ['GET', 'POST', 'DELETE', 'OPTIONS'], allowHeaders: ['Content-Type'] },
+    port: env.PORT,
+    // only the web app calls the agent, server to server: no browser origin needs access
+    cors: false,
+    middleware: [requireAgentToken],
     apiRoutes: routes,
+    // boot() handles SIGTERM itself: bots leave the call and saves are flushed before exit
+    handleShutdownSignals: false,
   },
 })
+
+boot(mastra)

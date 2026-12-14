@@ -1,12 +1,10 @@
 'use server'
 
 import { timingSafeEqual } from 'node:crypto'
-import { cookies } from 'next/headers'
+import { cookies, headers } from 'next/headers'
 import { redirect } from 'next/navigation'
-import { SESSION_COOKIE, sessionToken } from '@openroom/shared'
-
-/** Phones and Macs swap in curly quotes as you type ("smart punctuation"): treat them as straight. */
-const plain = (s: string) => s.replace(/[\u2018\u2019\u201A\u201B]/g, "'").replace(/[\u201C\u201D\u201E\u201F]/g, '"').trim()
+import { createSession, SESSION_COOKIE, SESSION_MAX_AGE_S } from '@openroom/shared'
+import { authConfig, plain, safeNext } from '@/lib/auth'
 
 const same = (a: string, b: string) => {
   const x = Buffer.from(a)
@@ -14,21 +12,56 @@ const same = (a: string, b: string) => {
   return x.length === y.length && timingSafeEqual(x, y)
 }
 
-/** Check the team password, set the session cookie (30 days), go where they were headed. */
+/** Wrong passwords per IP in the last minute (in memory: one web instance is enough for a team). */
+const failures = new Map<string, number[]>()
+const WINDOW_MS = 60_000
+const MAX_FAILURES = 5
+
+function recentFailures(ip: string) {
+  const now = Date.now()
+  const recent = (failures.get(ip) ?? []).filter(t => now - t < WINDOW_MS)
+  if (recent.length) failures.set(ip, recent)
+  else failures.delete(ip)
+  return recent
+}
+
+async function clientIp() {
+  const h = await headers()
+  // Railway's edge sets X-Real-IP; the last X-Forwarded-For hop is the one our proxy added
+  return h.get('x-real-ip') ?? h.get('x-forwarded-for')?.split(',').at(-1)?.trim() ?? 'unknown'
+}
+
+/** Check the team password, set the session cookie, go where they were headed. */
 export async function signIn(_: string | null, form: FormData): Promise<string | null> {
-  const password = process.env.TEAM_PASSWORD
-  if (!password) redirect('/')
-  if (!same(plain(String(form.get('password') ?? '')), plain(password))) return 'That’s not the team password.'
+  const auth = authConfig()
+  if (auth.mode === 'open') redirect('/')
+  if (auth.mode === 'broken') return 'Server not configured.'
+
+  const ip = await clientIp()
+  if (recentFailures(ip).length >= MAX_FAILURES) return 'Too many tries. Wait a minute and try again.'
+
+  const password = plain(String(form.get('password') ?? ''))
+  if (!password) return 'Enter the team password.'
+  if (!same(password, auth.password)) {
+    failures.set(ip, [...recentFailures(ip), Date.now()])
+    return 'That’s not the team password.'
+  }
+  failures.delete(ip)
 
   const jar = await cookies()
-  jar.set(SESSION_COOKIE, await sessionToken(password), {
+  jar.set(SESSION_COOKIE, await createSession(auth.secret), {
     httpOnly: true,
     sameSite: 'lax',
     secure: process.env.NODE_ENV === 'production',
-    maxAge: 60 * 60 * 24 * 30,
+    maxAge: SESSION_MAX_AGE_S,
     path: '/',
   })
-  const next = String(form.get('next') ?? '/')
-  // only same-site paths: never bounce to another origin
-  redirect(next.startsWith('/') && !next.startsWith('//') ? next : '/')
+  redirect(safeNext(String(form.get('next') ?? '/')))
+}
+
+/** Forget the session cookie on this device. */
+export async function signOut() {
+  const jar = await cookies()
+  jar.delete(SESSION_COOKIE)
+  redirect('/login')
 }

@@ -11,8 +11,12 @@ import { defineRailway, preserve, project, service, volume } from 'railway/iac'
  *                        └─ /data volume: saved meetings and their boards
  *
  * Secrets are not in this file. Set them once after `railway config apply`:
- *   railway variable set --service agent ANTHROPIC_API_KEY=… TEAM_PASSWORD=… [RECALL_API_KEY=… RECALL_REGION=…]
+ *   railway variable set --service agent ANTHROPIC_API_KEY=… TEAM_PASSWORD=… \
+ *     SESSION_SECRET=$(openssl rand -hex 32) AGENT_TOKEN=$(openssl rand -hex 32) [RECALL_API_KEY=… RECALL_REGION=…]
  *   railway variable set --service web NEXT_PUBLIC_TLDRAW_LICENSE_KEY=…
+ * The web service takes TEAM_PASSWORD, SESSION_SECRET and AGENT_TOKEN from the agent by reference.
+ * The agent refuses to start in production without ANTHROPIC_API_KEY, TEAM_PASSWORD,
+ * SESSION_SECRET and PUBLIC_BOARD_URL (apps/agent/src/env.ts).
  */
 export default defineRailway(() => {
   const agent = service('agent', {
@@ -32,6 +36,11 @@ export default defineRailway(() => {
       PUBLIC_BOARD_URL: 'https://${{web.RAILWAY_PUBLIC_DOMAIN}}',
       ANTHROPIC_API_KEY: preserve(),
       TEAM_PASSWORD: preserve(),
+      // signs session cookies (shared with web); rotating it signs everyone out
+      SESSION_SECRET: preserve(),
+      // the web app sends it on every forwarded API call
+      AGENT_TOKEN: preserve(),
+      OPENROOM_MEETING_BOT: preserve(),
       RECALL_API_KEY: preserve(),
       RECALL_REGION: preserve(),
       VEXA_API_URL: preserve(),
@@ -48,6 +57,8 @@ export default defineRailway(() => {
       SYNC_INTERNAL_URL: 'http://${{agent.RAILWAY_PRIVATE_DOMAIN}}:4112',
       // one password for the whole team, kept on the agent (it also checks the whiteboard socket)
       TEAM_PASSWORD: agent.env.TEAM_PASSWORD,
+      SESSION_SECRET: agent.env.SESSION_SECRET,
+      AGENT_TOKEN: agent.env.AGENT_TOKEN,
       NEXT_PUBLIC_TLDRAW_LICENSE_KEY: preserve(),
     },
   })

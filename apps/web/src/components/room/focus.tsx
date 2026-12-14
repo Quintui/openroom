@@ -8,8 +8,9 @@ import type { ActivityTarget } from '@openroom/shared'
  * from light up in the transcript; hover an underlined quote and its sticky
  * lights up on the board. Click to jump to the other side.
  *
- * It also tracks "follow": while nobody is panning or zooming the board by
- * hand, the camera glides to whatever Claude just changed.
+ * It also tracks "follow": while nobody is panning, zooming or typing on the
+ * board, the camera glides to whatever Claude just changed. Turning follow off
+ * by hand keeps it off until it's turned back on.
  */
 type Focus = { segmentIds: string[]; noteId?: string } | null
 
@@ -26,15 +27,19 @@ export type BoardApi = {
 type Ctx = {
   focus: Focus
   setFocus: (f: Focus) => void
-  /** scroll the transcript to a segment and flash it */
-  revealSegment: (segmentId: string) => void
+  /**
+   * scroll the transcript to a segment and flash it; with `open`, also open
+   * the transcript panel and move keyboard focus to the line ("Show source")
+   */
+  revealSegment: (segmentId: string, opts?: { open?: boolean }) => void
   /** fly the board camera to something and flash it */
   revealOnBoard: (t: BoardTarget) => void
   boardApi: React.RefObject<BoardApi | null>
-  /** call on manual panning/zooming; pauses follow for a while */
+  /** call on manual panning, zooming or typing; pauses follow for a while */
   touchBoard: () => void
   following: () => boolean
-  resumeFollow: () => void
+  /** the Follow Claude button */
+  setFollow: (on: boolean) => void
 }
 
 const FocusContext = createContext<Ctx | null>(null)
@@ -53,21 +58,31 @@ export function flash(el: Element | null) {
   )
 }
 
-type ProviderProps = { children: React.ReactNode; showBoard: () => void; showTranscript: () => void }
+type ProviderProps = {
+  children: React.ReactNode
+  showBoard: () => void
+  /** switch the panel to the transcript; `open` also opens the panel if it's closed */
+  showTranscript: (open: boolean) => void
+}
 
-export function FocusProvider({ children, showBoard, showTranscript }: ProviderProps): React.JSX.Element {
+export function FocusProvider({ children, showBoard, showTranscript }: ProviderProps) {
   const [focus, setFocus] = useState<Focus>(null)
   const lastTouch = useRef(0)
+  const followOn = useRef(true)
   const boardApi = useRef<BoardApi | null>(null)
 
-  const revealSegment: Ctx['revealSegment'] = useCallback(
-    (segmentId: string): void => {
-      showTranscript()
-      requestAnimationFrame((): void => {
-        const el: Element | null = document.querySelector(`[data-seg="${segmentId}"]`)
-        el?.scrollIntoView({ block: 'center', behavior: 'smooth' })
-        flash(el)
-      })
+  const revealSegment = useCallback(
+    (segmentId: string, { open = false } = {}) => {
+      showTranscript(open)
+      // two frames: the panel may only just be opening
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() => {
+          const el = document.querySelector<HTMLElement>(`[data-seg="${segmentId}"]`)
+          el?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+          if (open) el?.focus({ preventScroll: true })
+          flash(el)
+        }),
+      )
     },
     [showTranscript],
   )
@@ -77,7 +92,7 @@ export function FocusProvider({ children, showBoard, showTranscript }: ProviderP
       focus,
       setFocus,
       revealSegment,
-      revealOnBoard: (target: BoardTarget): void => {
+      revealOnBoard: target => {
         showBoard()
         boardApi.current?.reveal(target)
       },
@@ -85,9 +100,10 @@ export function FocusProvider({ children, showBoard, showTranscript }: ProviderP
       touchBoard: () => {
         lastTouch.current = Date.now()
       },
-      following: () => Date.now() - lastTouch.current > FOLLOW_PAUSE_MS,
-      resumeFollow: () => {
-        lastTouch.current = 0
+      following: () => followOn.current && Date.now() - lastTouch.current > FOLLOW_PAUSE_MS,
+      setFollow: on => {
+        followOn.current = on
+        if (on) lastTouch.current = 0
       },
     }),
     [focus, revealSegment, showBoard],
