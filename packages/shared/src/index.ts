@@ -63,8 +63,8 @@ export const Note = z.object({
   segmentId: z.string(),
   /** … and the exact words in it to underline */
   quote: z.string(),
-  /** question: set when someone answered it later */
-  answer: z.object({ text: z.string(), segmentId: z.string() }).optional(),
+  /** question: set when someone answered it later (segmentId: where, absent when typed on the board) */
+  answer: z.object({ text: z.string(), segmentId: z.string().optional() }).optional(),
   /** someone deleted this sticky on the board: leave it out of prompts and exports */
   dismissed: z.boolean().optional(),
   /** someone rewrote the sticky's text on the board: use it instead of `text` */
@@ -142,7 +142,8 @@ export const Milestone = z.object({
   order: z.number(),
   text: z.string(),
   owner: z.string().optional(),
-  segmentId: z.string(),
+  /** where the date was said; absent when it came from a request typed on the board */
+  segmentId: z.string().optional(),
 })
 export type Milestone = z.infer<typeof Milestone>
 
@@ -230,8 +231,8 @@ export const Suggestion = z.object({
 export type Suggestion = z.infer<typeof Suggestion>
 
 /** What the teammate is doing right now (shown under the transcript). */
-export const HelperState = z.enum(['idle', 'thinking', 'searching'])
-export type HelperState = z.infer<typeof HelperState>
+export const TeammateState = z.enum(['idle', 'thinking', 'searching'])
+export type TeammateState = z.infer<typeof TeammateState>
 
 // ── Room ────────────────────────────────────────────────────────────────────
 
@@ -268,9 +269,16 @@ export const Room = z.object({
   board: Board,
   activity: z.array(Activity),
   suggestions: z.array(Suggestion).default([]),
-  helper: HelperState.default('idle'),
-  /** the notes Claude writes at the end of the meeting (summary.ts); absent until then */
+  /** what the teammate is doing now (saves before the rename called this `helper`; it's never saved busy) */
+  teammate: TeammateState.default('idle'),
+  /** what the notes writer wrote at the end of the meeting (summary.ts); absent until then */
   summary: MeetingSummary.optional(),
+  /**
+   * The day the meeting is on (YYYY-MM-DD), when it isn't today: a replay of a
+   * recorded meeting keeps its own date, so "Thursday" lands in the right week.
+   * The board agent and the teammate get it as "Today". Absent = the real date.
+   */
+  meetingDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   createdAt: z.number(),
 })
 export type Room = z.infer<typeof Room>
@@ -302,7 +310,7 @@ export type RoomEvent =
   | { type: 'board'; board: Board }
   | { type: 'activity'; activity: Activity }
   | { type: 'suggestion'; suggestion: Suggestion }
-  | { type: 'helper'; helper: HelperState }
+  | { type: 'teammate'; teammate: TeammateState }
   | { type: 'status'; status: AgentStatus }
   | { type: 'notice'; notice?: string }
   | { type: 'participants'; participants: string[] }
@@ -371,3 +379,4 @@ export * from './session.ts'
 export * from './meet.ts'
 export * from './format.ts'
 export * from './summary.ts'
+export * from './stickies.ts'

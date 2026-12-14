@@ -2,12 +2,19 @@ import { z } from 'zod'
 import { DiagramNodeKind, type ActivityTarget, type Note, type Room } from '@openroom/shared'
 
 /**
- * Everything the slow loop can do to the board, in one place. The Mastra tools
- * (mastra/tools/board-tools.ts) and the scripted agent used for mock replays
- * both go through these ops, so a replay looks exactly like a live run.
+ * Everything the board agent can do to the board, in one place. The Mastra
+ * tools (mastra/tools/board-tools.ts) and the scripted agent used for demo
+ * replays both go through these ops, so a replay looks exactly like a live run.
  *
- * Each op mutates the room and returns a one-line description that shows up in
- * the transcript as Claude's activity ("Added Payment queue to the diagram").
+ * Each op checks its input against the room first (unknown notes, nodes or
+ * transcript lines are an error the model reads and can fix), then mutates the
+ * room and returns a one-line description that shows up in the transcript as
+ * Claude's activity ("Added Payment queue to the diagram"). Nothing changes
+ * when an op throws.
+ *
+ * Ops that cite where something was said take transcript segment ids. A
+ * request typed on the board has no transcript line, so they take none
+ * explicitly: an empty list, or null for a single id. Never a made-up id.
  */
 
 export type OpResult = { text: string; target: ActivityTarget; refs?: string[]; notes?: Note[] } | null
@@ -19,6 +26,19 @@ type Op<S extends z.ZodTypeAny> = {
 const op = <S extends z.ZodTypeAny>(o: Op<S>) => o
 
 const kebab = z.string().regex(/^[a-z0-9-]+$/, 'kebab-case id')
+
+/**
+ * Throw unless every id is a final transcript segment of the room. `op` names
+ * the tool in the message, so the model knows what to fix.
+ */
+function checkSegments(room: Room, op: string, ids: (string | null | undefined)[]) {
+  const known = new Set(room.segments.filter(s => s.final).map(s => s.id))
+  const unknown = [...new Set(ids.filter((id): id is string => typeof id === 'string' && !known.has(id)))]
+  if (!unknown.length) return
+  throw new Error(
+    `${op}: ${unknown.join(', ')} ${unknown.length === 1 ? 'is' : 'are'} not in the transcript. Use segment ids from the transcript, or none (an empty list, or null) when it came from a typed request.`,
+  )
+}
 
 /** Where the newest final segment starts: when the board agent names no segment, that's the sentence it is reacting to. */
 const lastFinalStart = (room: Room, nowMs: number) => room.segments.findLast(s => s.final)?.startMs ?? nowMs
@@ -143,9 +163,12 @@ export const boardOps = {
         'step = a step in a process, service = a system/component, store = a database/queue/storage, person = a person or team, external = a third party, decision = a choice point, risk = a known problem',
       ),
       detail: z.string().optional().describe('Optional 2–6 words under the label, e.g. "40% of timeouts"; one line'),
-      segmentIds: z.array(z.string()).describe('Transcript segment ids that support this node'),
+      segmentIds: z
+        .array(z.string())
+        .describe('Transcript segment ids that support this node; empty when it came only from a typed request'),
     }),
     apply: (room, node) => {
+      checkSegments(room, 'upsert_node', node.segmentIds)
       const nodes = room.board.diagram.nodes
       const i = nodes.findIndex(existing => existing.id === node.id)
       if (i === -1) {
@@ -240,7 +263,9 @@ export const boardOps = {
           }),
         )
         .max(6),
-      segmentIds: z.array(z.string()).describe('Transcript segment ids that support this comparison'),
+      segmentIds: z
+        .array(z.string())
+        .describe('Transcript segment ids that support this comparison; empty when it came only from a typed request'),
     }).superRefine((cmp, ctx) => {
       // the board draws one column per option: an extra cell would land outside the frame
       cmp.rows.forEach((row, i) => {
@@ -253,6 +278,7 @@ export const boardOps = {
       })
     }),
     apply: (room, cmp) => {
+      checkSegments(room, 'set_comparison', cmp.segmentIds)
       const list = room.board.comparisons
       const i = list.findIndex(existing => existing.id === cmp.id)
       const chosen = cmp.options.find(option => option.chosen)
@@ -286,9 +312,14 @@ export const boardOps = {
       order: z.number().describe('Sort key yyyymmdd; work out relative dates ("Thursday") from today\'s date in the request'),
       text: z.string().describe('What happens then, 2–6 words'),
       owner: z.string().optional().describe('Who it\'s on, if someone was named'),
-      segmentId: z.string().describe('Transcript segment id where the date was mentioned'),
+      segmentId: z
+        .string()
+        .nullable()
+        .describe('Transcript segment id where the date was mentioned, or null when it came from a typed request'),
     }),
-    apply: (room, milestone) => {
+    apply: (room, { segmentId, ...rest }) => {
+      checkSegments(room, 'add_milestone', [segmentId])
+      const milestone = { ...rest, ...(segmentId ? { segmentId } : {}) }
       const list = room.board.milestones
       const i = list.findIndex(existing => existing.id === milestone.id)
       if (i === -1) list.push(milestone)
@@ -313,12 +344,13 @@ export const boardOps = {
     input: z.object({
       noteId: z.string().describe('id of the open question note'),
       answer: z.string().describe('The answer, max ~12 words'),
-      segmentId: z.string().describe('Segment where it was answered'),
+      segmentId: z.string().nullable().describe('Segment where it was answered, or null when the answer came from a typed request'),
     }),
     apply: (room, { noteId, answer, segmentId }) => {
       const note = room.notes.find(n => n.id === noteId && n.kind === 'question' && !n.dismissed)
       if (!note) throw new Error(`resolve_question: no open question ${noteId} on the board`)
-      note.answer = { text: answer, segmentId }
+      checkSegments(room, 'resolve_question', [segmentId])
+      note.answer = { text: answer, ...(segmentId ? { segmentId } : {}) }
       return { text: 'Marked a question as answered', target: 'notes', refs: [note.id], notes: [note] }
     },
   }),

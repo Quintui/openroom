@@ -17,7 +17,7 @@ import type {
 } from '@tldraw/tlschema'
 import { createBindingId } from '@tldraw/tlschema'
 import type { IndexKey, JsonObject } from '@tldraw/utils'
-import { ownerDue, type Note } from '@openroom/shared'
+import { NOTE_COLOR, ownerDue, type Note } from '@openroom/shared'
 import { claudeMeta } from './ownership.ts'
 import { STICKY, type ItemPlan } from './plan.ts'
 
@@ -54,13 +54,6 @@ export function paragraphs(text: TLRichText): string[] {
   return (Array.isArray(text.content) ? text.content : []).map(plain)
 }
 
-export const STICKY_COLOR = {
-  idea: 'yellow',
-  decision: 'light-green',
-  action: 'light-blue',
-  question: 'light-violet',
-  number: 'grey',
-} as const satisfies Record<Note['kind'], string>
 
 /** What a sticky says: a bold header for its kind, the note, who said it. */
 export function stickyLines(note: Note, speaker?: string): Line[] {
@@ -243,7 +236,7 @@ export function specFor(item: Exclude<ItemPlan, { kind: 'arrow' }>): ShapeSpec {
         type: 'note',
         meta: claudeMeta({ ref: item.note.id, segmentIds: [item.note.segmentId], noteId: item.note.id, desc }),
         props: {
-          color: STICKY_COLOR[item.note.kind],
+          color: NOTE_COLOR[item.note.kind].tldraw,
           labelColor: 'black',
           size: 's',
           font: 'sans',

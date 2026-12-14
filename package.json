@@ -7,11 +7,16 @@
     "dev:agent": "pnpm --filter @openroom/agent dev",
     "dev:web": "pnpm --filter @openroom/web dev",
     "typecheck": "pnpm -r typecheck",
+    "lint": "biome lint .",
+    "test": "vitest run",
+    "test:watch": "vitest",
     "build": "pnpm -r --filter \"./apps/**\" build"
   },
   "packageManager": "pnpm@11.1.1",
   "devDependencies": {
-    "railway": "^3.22.0"
+    "@biomejs/biome": "2.6.11",
+    "railway": "^3.22.0",
+    "vitest": "5.1.2"
   },
   "engines": {
     "node": "22.x"

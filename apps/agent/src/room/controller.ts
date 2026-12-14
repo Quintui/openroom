@@ -6,7 +6,7 @@ import { env, meetingBot } from '../env.ts'
 import { errorText, log } from '../log.ts'
 import { runBoardAgent } from '../loops/board.ts'
 import { highlight, routeAsk, tooShort } from '../loops/highlighter.ts'
-import { NOTES_TIMEOUT_MS, replayNotes, writeNotes } from '../loops/notes.ts'
+import { NOTES_WRITER_TIMEOUT_MS, replaySummary, writeSummary } from '../loops/notes-writer.ts'
 import { failureReason, TIMEOUT_MS } from '../loops/model.ts'
 import { runTeammate } from '../loops/teammate.ts'
 import type { Ask } from '../loops/types.ts'
@@ -135,8 +135,8 @@ export class RoomController {
   private teammate?: Lane
   private timers: NodeJS.Timeout[] = []
   /** highlighter calls, one at a time so notes arrive in transcript order (settles when the queue is empty) */
-  private fastQueue: Promise<void> = Promise.resolve()
-  private fastBusy = false
+  private highlighterQueue: Promise<void> = Promise.resolve()
+  private highlighterBusy = false
   /** final segments waiting for the highlighter, with when they arrived */
   private pending: { segment: TranscriptSegment; at: number }[] = []
   /** final segments the highlighter has seen: each id is judged once, even if the STT revises it */
@@ -293,12 +293,12 @@ export class RoomController {
 
   /** One highlighter call at a time; whatever piled up meanwhile goes in the next call together. */
   private pumpHighlighter() {
-    if (this.fastBusy) return
-    this.fastBusy = true
-    this.fastQueue = (async () => {
+    if (this.highlighterBusy) return
+    this.highlighterBusy = true
+    this.highlighterQueue = (async () => {
       while (this.pending.length && !this.gone) await this.highlightBatch(this.pending.splice(0, HIGHLIGHT_BATCH))
     })().finally(() => {
-      this.fastBusy = false
+      this.highlighterBusy = false
     })
   }
 
@@ -366,7 +366,7 @@ export class RoomController {
   /**
    * End the meeting, in this order: stop taking speech and questions, let
    * work in flight finish, draw the board one last time over the final notes,
-   * leave the call, write the meeting notes (loops/notes.ts), and only then
+   * leave the call, have the notes writer write the summary (loops/notes-writer.ts), and only then
    * mark it ended (which is final).
    */
   end(): Promise<void> {
@@ -377,15 +377,15 @@ export class RoomController {
   private async finish() {
     this.close()
     // the Notes tab says "Writing the summary…" from here until it lands
-    const summarize = !this.gone && this.finals() > 0
-    if (summarize) rooms.setSummary(this.roomId, { status: 'writing', startedAt: Date.now() })
+    const wantSummary = !this.gone && this.finals() > 0
+    if (wantSummary) rooms.setSummary(this.roomId, { status: 'writing', startedAt: Date.now() })
     // every model call has its own deadline; these are a backstop
-    await settle([this.fastQueue, this.scripted?.drain(), this.teammate?.running, this.board.running], TIMEOUT_MS['board agent'] + 5_000)
+    await settle([this.highlighterQueue, this.scripted?.drain(), this.teammate?.running, this.board.running], TIMEOUT_MS['board agent'] + 5_000)
     if (!this.scripted && !this.gone) await settle([this.board.last()], TIMEOUT_MS['board agent'] + 5_000)
     const dropped = (this.teammate?.asks.length ?? 0) + this.board.asks.length
     if (dropped) log(this.roomId, 'room', { event: 'questions left unanswered at the end', count: dropped })
     await this.source.stop().catch(err => log(this.roomId, 'room', { event: 'leave failed', error: errorText(err) }))
-    if (summarize && !this.gone) await this.writeSummary()
+    if (wantSummary && !this.gone) await this.summarize()
     if (this.gone) return
     // "having trouble" means nothing once it's over
     if (this.troubleNotice && rooms.get(this.roomId)?.notice === this.troubleNotice) rooms.setNotice(this.roomId, undefined)
@@ -397,25 +397,25 @@ export class RoomController {
   }
 
   /**
-   * The notes people keep: one model call over the whole meeting (a replay
-   * builds them from its recorded stickies). If it fails or runs out of time
-   * the meeting still ends, and the Notes tab keeps showing the live notes.
+   * The summary people keep: the notes writer, one model call over the whole
+   * meeting (a replay builds it from its recorded stickies). If it fails or runs
+   * out of time the meeting still ends, and the Notes tab keeps the live notes.
    */
-  private async writeSummary() {
+  private async summarize() {
     const room = rooms.get(this.roomId)
     if (!room) return
     try {
       const { content, model } = this.scripted
-        ? { content: replayNotes(room), model: 'replay' }
+        ? { content: replaySummary(room), model: 'replay' }
         : await Promise.race([
-            writeNotes(this.mastra, room),
-            sleep(NOTES_TIMEOUT_MS + 5_000).then(() => Promise.reject(new Error('notes writer timed out'))),
+            writeSummary(this.mastra, room),
+            sleep(NOTES_WRITER_TIMEOUT_MS + 5_000).then(() => Promise.reject(new Error('notes writer timed out'))),
           ])
       if (this.gone) return
       rooms.setSummary(this.roomId, { status: 'ready', by: model, createdAt: Date.now(), ...content })
     } catch (err) {
       // logged by the call (or the backstop above); the live notes stay
-      log(this.roomId, 'room', { event: 'meeting notes not written', error: errorText(err) })
+      log(this.roomId, 'room', { event: 'summary not written', error: errorText(err) })
       if (!this.gone) rooms.setSummary(this.roomId, undefined)
     }
   }
@@ -469,7 +469,7 @@ export const liveControllers = () => [...controllers.values()]
 /** How to start a room's meeting source, checked before anything is created. */
 async function prepare(body: CreateRoomBody, hasKey: boolean) {
   if (body.source === 'mock') {
-    const lines = await loadScript(body.script)
+    const { lines, meetingDate } = await loadScript(body.script)
     const scripted = body.agent === 'scripted' || !hasKey
     if (scripted && body.agent !== 'scripted') {
       console.warn('[openroom] No ANTHROPIC_API_KEY: replaying the scripted agent run for this mock meeting.')
@@ -477,6 +477,7 @@ async function prepare(body: CreateRoomBody, hasKey: boolean) {
     const agent = scripted ? await ScriptedAgent.load(body.script) : undefined
     return {
       source: 'mock' as const,
+      meetingDate,
       agent,
       makeSource: (_roomId: string) => (cb: MeetingCallbacks) => new MockMeeting(cb, lines, body.speed),
     }
@@ -491,6 +492,7 @@ async function prepare(body: CreateRoomBody, hasKey: boolean) {
   if (!url) throw new StartError('A Google Meet link is required')
   return {
     source: kind,
+    meetingDate: undefined,
     agent: undefined,
     makeSource: (roomId: string) => (cb: MeetingCallbacks) =>
       kind === 'recall' ? new RecallMeeting(cb, url, roomId) : new VexaMeeting(cb, url, roomId),
@@ -509,6 +511,7 @@ export async function openRoom(mastra: Mastra, body: CreateRoomBody) {
     meetingUrl: body.meetingUrl,
     source: plan.source,
     agent: plan.agent ? 'scripted' : 'live',
+    ...(plan.meetingDate ? { meetingDate: plan.meetingDate } : {}),
   })
   let controller: RoomController | undefined
   try {

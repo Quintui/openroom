@@ -83,5 +83,16 @@ export function selectionBlock(selection: string[] | undefined) {
   return `They selected this on the whiteboard and are asking about it:\n<selection>\n${items.join('\n').slice(0, 6000)}\n</selection>`
 }
 
+/**
+ * "Today: 2026-11-24 (Tuesday)": the meeting's own date when it has one (a
+ * replay of a recorded meeting), else the real date. The weekday is spelled
+ * out so "Thursday" can be worked out without a calendar.
+ */
+export function today(room: { meetingDate?: string }, now = new Date()) {
+  const date = room.meetingDate ?? now.toISOString().slice(0, 10)
+  const weekday = new Date(`${date}T12:00:00Z`).toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' })
+  return `Today: ${date} (${weekday})`
+}
+
 /** A person's request, quoted as data. */
 export const quoted = (who: string, text: string) => `<request from="${who.replace(/"/g, "'")}">${text}</request>`

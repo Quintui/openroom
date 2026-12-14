@@ -18,18 +18,23 @@ export type Loop = 'highlighter' | 'board agent' | 'teammate' | 'notes writer' |
 /** A short id that ties together the lines of one model run. */
 export const runId = () => randomUUID().slice(0, 8)
 
-/** Tokens a model call used, from Mastra's usage object (missing fields count as 0). */
+/**
+ * Tokens a model call used, from Mastra's usage object (missing fields count as 0).
+ * tokensIn is every input token, cache reads and writes included (the AI SDK's
+ * total), so the uncached part is tokensIn - cacheRead - cacheWrite.
+ */
 export function usageFields(u: unknown) {
-  const n = (k: string) => {
-    const v = u && typeof u === 'object' ? (u as Record<string, unknown>)[k] : undefined
-    return typeof v === 'number' ? v : 0
+  const get = (o: unknown, k: string) => {
+    const v = o && typeof o === 'object' ? (o as Record<string, unknown>)[k] : undefined
+    return typeof v === 'number' ? v : undefined
   }
+  const details = u && typeof u === 'object' ? (u as Record<string, unknown>).inputTokenDetails : undefined
   return {
-    tokensIn: n('inputTokens'),
-    cacheRead: n('cachedInputTokens'),
-    cacheWrite: n('cacheCreationInputTokens'),
-    tokensOut: n('outputTokens'),
-    reasoning: n('reasoningTokens'),
+    tokensIn: get(u, 'inputTokens') ?? 0,
+    cacheRead: get(u, 'cachedInputTokens') ?? get(details, 'cacheReadTokens') ?? 0,
+    cacheWrite: get(u, 'cacheCreationInputTokens') ?? get(details, 'cacheWriteTokens') ?? 0,
+    tokensOut: get(u, 'outputTokens') ?? 0,
+    reasoning: get(u, 'reasoningTokens') ?? 0,
   }
 }
 

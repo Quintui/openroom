@@ -5,13 +5,13 @@ import {
   Room as RoomSchema,
   type Activity,
   type AgentStatus,
-  type HelperState,
   type MeetingSummary,
   type Note,
   type Room,
   type RoomEvent,
   type RoomSummary,
   type Suggestion,
+  type TeammateState,
   type TranscriptSegment,
 } from '@openroom/shared'
 import { boardOps, type BoardOpName, type OpResult } from './board-ops.ts'
@@ -37,18 +37,55 @@ const NEXT: Record<AgentStatus, readonly AgentStatus[]> = {
   ended: [],
 }
 
+/** A meeting's line in the list on the home page. */
+function listEntry(r: Room): RoomSummary {
+  const notes = r.notes.filter(n => !n.dismissed)
+  return {
+    id: r.id,
+    title: r.title,
+    source: r.source,
+    status: r.status,
+    createdAt: r.createdAt,
+    durationMs: r.segments.findLast(s => s.final)?.startMs ?? 0,
+    participants: r.participants,
+    topics: r.board.topics.map(t => t.title),
+    notes: notes.length,
+    // the summary, once written, has the deduped counts
+    decisions: r.summary?.status === 'ready' ? r.summary.decisions.length : notes.filter(n => n.kind === 'decision').length,
+    actions: r.summary?.status === 'ready' ? r.summary.actions.length : notes.filter(n => n.kind === 'action').length,
+  }
+}
+
+/** A room just read from disk, brought up to date. */
+function tidy(room: Room) {
+  // nobody is busy in a room that was just loaded
+  room.teammate = 'idle'
+  // meetings saved before topics had ids: give them one, so set_topic can update them
+  room.board.topics.forEach((t, i) => {
+    t.id ||= `topic-${i + 1}`
+  })
+  // a summary that was still being written when the server stopped never will be
+  if (room.summary?.status === 'writing') room.summary = undefined
+  return room
+}
+
 /**
  * Rooms in memory, saved to disk on every change (room/persist.ts) and loaded
  * back when the server starts. One process is plenty for a team; swap for
  * Postgres + pub/sub if it ever needs more than one.
+ *
+ * Finished meetings from before the start stay on disk: only their line in the
+ * list is kept, and the whole room is read the first time someone opens it.
  */
-class RoomStore {
+export class RoomStore {
   private rooms = new Map<string, Room>()
+  /** ended meetings on disk that nobody has opened since the server started */
+  private archived = new Map<string, RoomSummary>()
   private bus = new EventEmitter().setMaxListeners(0)
   private persist?: Persist
 
   /**
-   * Attach the disk and load saved meetings. Returns the ones that were live
+   * Attach the disk and read saved meetings. Returns the ones that were live
    * when the server stopped: the caller tries to pick their bots up again
    * (mastra/boot.ts), and ends the ones it can't.
    */
@@ -56,39 +93,22 @@ class RoomStore {
     this.persist = persist
     const live: Room[] = []
     for (const room of persist.loadAll('rooms', RoomSchema)) {
-      room.helper = 'idle'
-      // meetings saved before topics had ids: give them one, so set_topic can update them
-      room.board.topics.forEach((t, i) => (t.id ||= `topic-${i + 1}`))
-      // a summary that was still being written when the server stopped never will be
-      if (room.summary?.status === 'writing') room.summary = undefined
+      tidy(room)
+      if (room.status === 'ended') {
+        this.archived.set(room.id, listEntry(room))
+        continue
+      }
       this.rooms.set(room.id, room)
-      if (room.status !== 'ended') live.push(room)
+      live.push(room)
     }
-    if (this.rooms.size) console.log(`[persist] loaded ${this.rooms.size} meetings from ${persist.dir}`)
+    const total = this.rooms.size + this.archived.size
+    if (total) console.log(`[persist] found ${total} meetings in ${persist.dir} (${live.length} were live)`)
     return live
   }
 
   /** Every meeting, newest first. */
   list(): RoomSummary[] {
-    return [...this.rooms.values()]
-      .sort((a, b) => b.createdAt - a.createdAt)
-      .map(r => {
-        const notes = r.notes.filter(n => !n.dismissed)
-        return {
-          id: r.id,
-          title: r.title,
-          source: r.source,
-          status: r.status,
-          createdAt: r.createdAt,
-          durationMs: r.segments.findLast(s => s.final)?.startMs ?? 0,
-          participants: r.participants,
-          topics: r.board.topics.map(t => t.title),
-          notes: notes.length,
-          // the end-of-meeting notes, once written, are the deduped count
-          decisions: r.summary?.status === 'ready' ? r.summary.decisions.length : notes.filter(n => n.kind === 'decision').length,
-          actions: r.summary?.status === 'ready' ? r.summary.actions.length : notes.filter(n => n.kind === 'action').length,
-        }
-      })
+    return [...[...this.rooms.values()].map(listEntry), ...this.archived.values()].sort((a, b) => b.createdAt - a.createdAt)
   }
 
   /** Tell open boards the meeting is gone (they close their stream), then forget it. */
@@ -96,10 +116,11 @@ class RoomStore {
     this.bus.emit(id, { type: 'deleted' } satisfies RoomEvent)
     this.bus.removeAllListeners(id)
     this.rooms.delete(id)
+    this.archived.delete(id)
     this.persist?.remove(id)
   }
 
-  create(init: Pick<Room, 'title' | 'meetingUrl' | 'source' | 'agent'>): Room {
+  create(init: Pick<Room, 'title' | 'meetingUrl' | 'source' | 'agent' | 'meetingDate'>): Room {
     const room: Room = {
       ...init,
       id: shortId(),
@@ -110,7 +131,7 @@ class RoomStore {
       board: emptyBoard(),
       activity: [],
       suggestions: [],
-      helper: 'idle',
+      teammate: 'idle',
       rev: 0,
       createdAt: Date.now(),
     }
@@ -120,11 +141,22 @@ class RoomStore {
   }
 
   get(id: string): Room | undefined {
-    return this.rooms.get(id)
+    return this.rooms.get(id) ?? this.open(id)
+  }
+
+  /** Read a finished meeting from disk the first time someone asks for it. */
+  private open(id: string): Room | undefined {
+    if (!this.archived.has(id) || !this.persist) return undefined
+    this.archived.delete(id)
+    const loaded = this.persist.load('rooms', id, RoomSchema)
+    if (!loaded.ok) return undefined
+    const room = tidy(loaded.value)
+    this.rooms.set(id, room)
+    return room
   }
 
   require(id: string): Room {
-    const room = this.rooms.get(id)
+    const room = this.get(id)
     if (!room) throw new Error(`Room ${id} not found`)
     return room
   }
@@ -158,7 +190,7 @@ class RoomStore {
 
   /** Someone deleted this sticky on the board: keep it out of prompts, counts and exports. */
   dismissNote(roomId: string, noteId: string) {
-    const note = this.rooms.get(roomId)?.notes.find(n => n.id === noteId)
+    const note = this.get(roomId)?.notes.find(n => n.id === noteId)
     if (!note || note.dismissed) return
     note.dismissed = true
     this.emit(roomId, { type: 'note', note })
@@ -166,7 +198,7 @@ class RoomStore {
 
   /** Someone undid deleting this sticky: it's back in prompts, counts and exports. */
   restoreNote(roomId: string, noteId: string) {
-    const note = this.rooms.get(roomId)?.notes.find(n => n.id === noteId)
+    const note = this.get(roomId)?.notes.find(n => n.id === noteId)
     if (!note?.dismissed) return
     note.dismissed = undefined
     this.emit(roomId, { type: 'note', note })
@@ -174,7 +206,7 @@ class RoomStore {
 
   /** Someone rewrote the sticky's text on the board: that's the note's text from now on. */
   editNote(roomId: string, noteId: string, text: string) {
-    const note = this.rooms.get(roomId)?.notes.find(n => n.id === noteId)
+    const note = this.get(roomId)?.notes.find(n => n.id === noteId)
     const clean = text.trim()
     if (!note || !clean || (note.editedText ?? note.text) === clean) return
     note.editedText = clean === note.text ? undefined : clean
@@ -184,9 +216,11 @@ class RoomStore {
   /**
    * Run one board op (a tool call from the board agent, or a scripted step),
    * re-run the diagram layout if needed, broadcast, and log the activity.
+   * An ended meeting's board is final: a tool call that arrives late changes nothing.
    */
   async applyOp(roomId: string, name: BoardOpName, rawInput: unknown) {
     const room = this.require(roomId)
+    if (room.status === 'ended') return { ok: false, changed: false, text: 'The meeting has ended: the board is final' }
     const def = boardOps[name]
     const input = def.input.parse(rawInput)
     const apply = def.apply as (room: Room, input: unknown, nowMs: number) => OpResult
@@ -219,16 +253,17 @@ class RoomStore {
     return full
   }
 
-  setHelper(roomId: string, helper: HelperState) {
-    const room = this.rooms.get(roomId)
-    if (!room || room.helper === helper) return
-    room.helper = helper
-    this.emit(roomId, { type: 'helper', helper })
+  /** What the teammate is doing ("thinking", "searching"), shown under the transcript. */
+  setTeammate(roomId: string, teammate: TeammateState) {
+    const room = this.get(roomId)
+    if (!room || room.teammate === teammate) return
+    room.teammate = teammate
+    this.emit(roomId, { type: 'teammate', teammate })
   }
 
   /** Move the status along (see NEXT). Returns false when the move isn't allowed, e.g. out of `ended`. */
   setStatus(roomId: string, status: AgentStatus): boolean {
-    const room = this.rooms.get(roomId)
+    const room = this.get(roomId)
     if (!room) return false
     if (room.status === status) return true
     if (!NEXT[room.status].includes(status)) return false
@@ -239,13 +274,13 @@ class RoomStore {
 
   /** A run finished: back to listening, but only from thinking or drawing (never out of joining or ended). */
   doneWorking(roomId: string) {
-    const status = this.rooms.get(roomId)?.status
+    const status = this.get(roomId)?.status
     if (status === 'thinking' || status === 'drawing') this.setStatus(roomId, 'listening')
   }
 
-  /** The end-of-meeting notes (loops/notes.ts): writing, ready, or undefined to fall back to the live notes. */
+  /** The notes writer's summary (loops/notes-writer.ts): writing, ready, or undefined to fall back to the live notes. */
   setSummary(roomId: string, summary: MeetingSummary | undefined) {
-    const room = this.rooms.get(roomId)
+    const room = this.get(roomId)
     if (!room || (!room.summary && !summary)) return
     room.summary = summary
     this.emit(roomId, { type: 'summary', summary })
@@ -253,7 +288,7 @@ class RoomStore {
 
   /** Shown in the header in any status; undefined clears it. */
   setNotice(roomId: string, notice?: string) {
-    const room = this.rooms.get(roomId)
+    const room = this.get(roomId)
     if (!room || room.notice === notice) return
     room.notice = notice
     this.emit(roomId, { type: 'notice', notice })
@@ -261,7 +296,7 @@ class RoomStore {
 
   /** The provider's id for this meeting's bot, so a restart can find it again. */
   setBot(roomId: string, botId: string | undefined) {
-    const room = this.rooms.get(roomId)
+    const room = this.get(roomId)
     if (!room || room.botId === botId) return
     room.botId = botId
     room.rev++

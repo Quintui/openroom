@@ -1,0 +1,144 @@
+import { describe, expect, it } from 'vitest'
+import { findQuote, tooShort } from '../src/loops/highlighter.ts'
+import { usageFields } from '../src/log.ts'
+import { failureReason } from '../src/loops/model.ts'
+import { checkSummary, replaySummary } from '../src/loops/notes-writer.ts'
+import { CHUNK, newestFirstFit, selectionBlock, today, transcriptParts } from '../src/loops/transcript.ts'
+import { makeRoom, note, seg } from './helpers.ts'
+
+describe('the notes writer’s output is checked before anyone sees it', () => {
+  const raw = (over = {}) => ({ summary: '  We picked the queue.  ', decisions: [], actions: [], openQuestions: [], ...over })
+
+  it('drops segment ids that aren’t in the transcript, and items left with none', () => {
+    const { content, droppedIds, droppedItems } = checkSummary(
+      raw({
+        decisions: [
+          { text: 'Go with the queue', segmentIds: ['s3', 'seg-99', 'live:Marcus'] },
+          { text: 'Ship in March', segmentIds: ['seg-404'] },
+        ],
+      }),
+      makeRoom(),
+    )
+    expect(content.decisions).toEqual([{ text: 'Go with the queue', segmentIds: ['s3'] }])
+    expect(content.summary).toBe('We picked the queue.')
+    expect(droppedIds).toBe(3)
+    expect(droppedItems).toBe(1)
+  })
+
+  it('reads ids written with brackets, merges repeats and trims a trailing period', () => {
+    const { content } = checkSummary(
+      raw({
+        actions: [
+          { text: 'Marcus writes the alert.', segmentIds: ['[s2]', 's2'], owner: ' Marcus ', due: '' },
+          { text: 'marcus writes the alert', segmentIds: ['s3'] },
+        ],
+      }),
+      makeRoom(),
+    )
+    expect(content.actions).toEqual([{ text: 'Marcus writes the alert', segmentIds: ['s2'], owner: 'Marcus' }])
+  })
+
+  it('caps how many items and ids an item can have', () => {
+    const many = Array.from({ length: 40 }, (_, i) => ({ text: `Decision ${i}`, segmentIds: ['s1', 's2', 's3', 's1'] }))
+    const { content } = checkSummary(raw({ decisions: many }), makeRoom())
+    expect(content.decisions).toHaveLength(25)
+    expect(content.decisions[0].segmentIds).toEqual(['s1', 's2', 's3'])
+  })
+
+  it('a replay builds its summary from the recorded stickies: no repeats, no answered questions, no deleted notes', () => {
+    const room = makeRoom({
+      notes: [
+        note('d1', 'decision', 'Use the queue', 's3'),
+        note('d2', 'decision', 'Use the queue', 's3'),
+        note('a1', 'action', 'Write the alert', 's2', { owner: 'Marcus', due: 'Friday' }),
+        note('q1', 'question', 'Who briefs support?', 's1', { answer: { text: 'Priya', segmentId: 's2' } }),
+        note('q2', 'question', 'What about Apple?', 's1'),
+        note('x', 'decision', 'Deleted one', 's1', { dismissed: true }),
+      ],
+    })
+    room.board.topics = [
+      { id: 'a', title: 'A', gist: 'Planning the launch', startMs: 0 },
+      { id: 'b', title: 'B', gist: 'Picked the queue.', startMs: 1 },
+    ]
+    expect(replaySummary(room)).toEqual({
+      summary: 'Planning the launch. Picked the queue.',
+      decisions: [{ text: 'Use the queue', segmentIds: ['s3'] }],
+      actions: [{ text: 'Write the alert', segmentIds: ['s2'], owner: 'Marcus', due: 'Friday' }],
+      openQuestions: [{ text: 'What about Apple?', segmentIds: ['s1'] }],
+    })
+  })
+})
+
+describe('the highlighter', () => {
+  it('underlines the quote as it is in the sentence, or nothing', () => {
+    const text = 'Right now the app calls the  payments service directly.'
+    expect(findQuote(text, 'the app calls')).toBe('the app calls')
+    expect(findQuote(text, '“The App calls the payments service.”')).toBe('the app calls the  payments service')
+    expect(findQuote(text, 'something nobody said')).toBe('')
+    expect(findQuote(text, '  ')).toBe('')
+  })
+
+  it('skips the model for "Yeah." but not for short lines with a figure or the name', () => {
+    expect(tooShort(seg('a', 'A', 'Yeah, right.', 0))).toBe(true)
+    expect(tooShort(seg('a', 'A', 'About 8 percent', 0))).toBe(false)
+    expect(tooShort(seg('a', 'A', 'Claude, draw it', 0))).toBe(false)
+    expect(tooShort(seg('a', 'A', 'So that is the plan then', 0))).toBe(false)
+  })
+})
+
+describe('prompts', () => {
+  const finals = (n: number) => Array.from({ length: n }, (_, i) => seg(`s${i}`, 'A', `line ${i}`, i))
+
+  it('whole blocks of the transcript end in the cache marker; the rest comes after it', () => {
+    const { whole, latest } = transcriptParts(finals(25), { keep: 400, step: 200 })
+    const marked = whole.filter(p => p.providerOptions)
+    expect(marked).toHaveLength(1)
+    expect(marked[0].text.split('\n')).toHaveLength(CHUNK)
+    expect(marked[0].text).toContain('[s19]')
+    expect(latest[0].text).toContain('[s24]')
+    // a later run with more lines sends the same blocks, byte for byte (so they're read from the cache)
+    const again = transcriptParts(finals(29), { keep: 400, step: 200 })
+    expect(again.whole.map(p => p.text)).toEqual(whole.map(p => p.text))
+  })
+
+  it('a long meeting slides its window in big steps', () => {
+    const { whole } = transcriptParts(finals(650), { keep: 400, step: 200 })
+    expect(whole[0].text).toContain('the first 200 lines are left out')
+    expect(transcriptParts([], { keep: 400, step: 200 }).latest[0].text).toBe('Nobody has said anything yet.')
+  })
+
+  it('keeps the newest lines that fit, and says how many are left out', () => {
+    expect(newestFirstFit(['aaaa', 'bbbb', 'cccc'], 10, 'notes')).toEqual(['(1 older notes not shown)', 'bbbb', 'cccc'])
+  })
+
+  it('bounds what someone selected', () => {
+    expect(selectionBlock(undefined)).toBe('')
+    const block = selectionBlock(Array.from({ length: 100 }, () => 'x'.repeat(1000)))
+    expect(block.length).toBeLessThan(6200)
+  })
+
+  it('"Today" is the meeting’s own date when it has one, with the weekday', () => {
+    expect(today({ meetingDate: '2026-11-24' })).toBe('Today: 2026-11-24 (Tuesday)')
+    expect(today({}, new Date('2026-12-14T09:00:00Z'))).toBe('Today: 2026-12-14 (Monday)')
+  })
+
+  it('says why a call failed in words people can read', () => {
+    expect(failureReason(new Error('The operation was aborted due to timeout'))).toBe('timed out')
+    expect(failureReason(new Error('429 Too Many Requests'))).toBe('rate limited')
+    expect(failureReason(new Error('401 invalid x-api-key'))).toBe('API key rejected')
+    expect(failureReason(new Error('529 overloaded'))).toBe('Claude is overloaded')
+    expect(failureReason('weird')).toBe('unexpected error')
+  })
+})
+
+describe('the log', () => {
+  it('reads cache tokens from either usage shape', () => {
+    expect(usageFields({ inputTokens: 100, cachedInputTokens: 60, cacheCreationInputTokens: 10, outputTokens: 5 })).toEqual({
+      tokensIn: 100, cacheRead: 60, cacheWrite: 10, tokensOut: 5, reasoning: 0,
+    })
+    expect(usageFields({ inputTokens: 100, inputTokenDetails: { cacheReadTokens: 50, cacheWriteTokens: 20 }, outputTokens: 5, reasoningTokens: 2 })).toEqual({
+      tokensIn: 100, cacheRead: 50, cacheWrite: 20, tokensOut: 5, reasoning: 2,
+    })
+    expect(usageFields(undefined)).toEqual({ tokensIn: 0, cacheRead: 0, cacheWrite: 0, tokensOut: 0, reasoning: 0 })
+  })
+})

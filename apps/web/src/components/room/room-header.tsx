@@ -194,7 +194,7 @@ function MeetingMenu({ room, copyNotes, rename }: { room: Room; copyNotes: () =>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="start" className="w-60">
           <DropdownMenuGroup>
-            <DropdownMenuLabel>Meeting notes</DropdownMenuLabel>
+            <DropdownMenuLabel>Notes</DropdownMenuLabel>
             <div className="px-2 pb-2 text-sm text-muted-foreground md:hidden">
               {room.source === 'mock' && `${replayLabel(room)} · `}
               {room.notice || STATUS[room.status].label}

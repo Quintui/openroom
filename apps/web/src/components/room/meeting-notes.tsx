@@ -1,7 +1,7 @@
 import { ownerDue, type Note, type Room, type SummaryAction } from '@openroom/shared'
 import { ArrowUpRight, CircleCheck, CircleHelp, ListTodo, Loader2 } from 'lucide-react'
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty'
-import { clock, noteText, readySummary } from '@/lib/format'
+import { clock, meetingDay, noteText, readySummary } from '@/lib/format'
 import { useFocus } from './focus'
 
 /** Decisions, action items and open questions, in that order. */
@@ -13,7 +13,7 @@ export function outcomes(notes: Note[]) {
   ]
 }
 
-/** One line in an outcomes list, whether it came from the end-of-meeting notes or a live sticky. */
+/** One line in an outcomes list, whether it came from the summary or a live sticky. */
 type Row = { key: string; text: string; who?: string; atMs?: number; reveal: () => void }
 
 /**
@@ -68,7 +68,7 @@ export function MeetingNotes({ room, notes }: { room: Room; notes: Note[] }) {
     <article className="mx-auto max-w-3xl px-6 py-10 wrap-anywhere sm:px-12 sm:py-14">
       <h1 className="font-serif text-4xl tracking-tight">{room.title}</h1>
       <p className="mt-2 text-muted-foreground">
-        {new Date(room.createdAt).toLocaleDateString(undefined, { dateStyle: 'long' })}
+        {meetingDay(room).toLocaleDateString(undefined, { dateStyle: 'long' })}
         {room.participants.length > 0 && ` · ${room.participants.join(', ')}`}
       </p>
       {writing && (
@@ -102,7 +102,7 @@ export function MeetingNotes({ room, notes }: { room: Room; notes: Note[] }) {
       {!summary && !topics.length && !groups.some(g => g.rows.length > 0) && !writing && (
         <Empty>
           <EmptyHeader>
-            <EmptyTitle>{room.status === 'ended' ? 'No meeting notes' : 'Listening for the first topic…'}</EmptyTitle>
+            <EmptyTitle>{room.status === 'ended' ? 'No notes' : 'Listening for the first topic…'}</EmptyTitle>
             <EmptyDescription>Summaries and outcomes appear here as Claude updates the board.</EmptyDescription>
           </EmptyHeader>
         </Empty>
@@ -114,7 +114,7 @@ export function MeetingNotes({ room, notes }: { room: Room; notes: Note[] }) {
             <ul>
               {rows.map(row => (
                 <li key={row.key}>
-                  <button
+                  <button type="button"
                     className="flex w-full items-baseline gap-3 rounded-lg px-2 py-2 text-left text-base hover:bg-paper"
                     onClick={row.reveal}
                   >

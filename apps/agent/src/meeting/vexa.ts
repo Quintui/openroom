@@ -37,7 +37,8 @@ const RunningBot = z.looseObject({
   native_meeting_id: z.string().nullish(),
   status: z.string().nullish(),
   meeting_status: z.string().nullish(),
-  data: z.unknown(),
+  // optional: zod 4 makes a bare z.unknown() key required, and an entry without `data` would be dropped
+  data: z.unknown().optional(),
 })
 const Status = z.looseObject({ running_bots: z.array(z.unknown()).nullish(), running: z.array(z.unknown()).nullish() })
 const Respawn = z.object({

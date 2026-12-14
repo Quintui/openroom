@@ -1,5 +1,5 @@
 import { createShapeId, type TLShapeId } from '@tldraw/tlschema'
-import { DIAGRAM_NODE, type ActivityTarget, type Comparison, type DiagramNode, type Note, type Room } from '@openroom/shared'
+import { DIAGRAM_NODE, noteShapeKey, type ActivityTarget, type Comparison, type DiagramNode, type Note, type Room } from '@openroom/shared'
 
 /**
  * Room → what should be on the whiteboard. Pure: no editor, no canvas, so it's
@@ -79,7 +79,8 @@ export type Surroundings = {
 
 /** The ids sync and the overlays use for a ref (note id, node id, cluster id…). */
 export const shapeIdFor = {
-  note: (id: string) => sid(`note:${id}`),
+  /** the browser finds a note's sticky the same way (noteShapeKey in @openroom/shared) */
+  note: (id: string) => sid(noteShapeKey(id)),
   node: (id: string) => sid(`node:${id}`),
   milestone: (id: string) => sid(`ms:${id}`),
 }
@@ -212,7 +213,7 @@ export function plan(room: Room, around: Surroundings = { obstacles: [], pinned:
         dash: 'solid',
         text: { lines: [{ text: milestone.date, bold: true }, { text: milestone.text }, ...(milestone.owner ? [{ text: milestone.owner }] : [])] },
         ref: milestone.id,
-        segmentIds: [milestone.segmentId],
+        segmentIds: milestone.segmentId ? [milestone.segmentId] : [],
       })
       if (i > 0) {
         const previous = milestones[i - 1]

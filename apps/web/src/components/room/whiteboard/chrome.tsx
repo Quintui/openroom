@@ -196,7 +196,7 @@ function EmptyHint({ ended }: { ended: boolean }) {
     <Empty className="pointer-events-none absolute inset-0 pb-28">
       <EmptyHeader>
         <Sparkles className="mb-2 size-6 text-claude" />
-        <EmptyTitle>{ended ? 'No meeting notes on the board' : 'Claude is listening'}</EmptyTitle>
+        <EmptyTitle>{ended ? 'No notes on the board' : 'Claude is listening'}</EmptyTitle>
         <EmptyDescription>
           {ended
             ? 'You can still draw or add sticky notes.'

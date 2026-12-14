@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
@@ -6,38 +7,60 @@ import { env } from '../env.ts'
 import { StartError, type MeetingCallbacks, type MeetingSource } from './types.ts'
 
 /**
- * Replays a scripted meeting from apps/agent/scripts/<name>.json at real pace.
+ * Replays a scripted meeting from apps/agent/scripts/<name>.json (or
+ * scripts/local/<name>.json) at real pace.
  * Each line is first sent as a partial (half the words), then as final, like a
  * real streaming speech-to-text engine. Use it to develop without a call, and
  * for recording takes that are identical every time.
+ *
+ * A script is either a list of lines, or `{ meetingDate, lines }`: the day the
+ * meeting is set on (YYYY-MM-DD), so the agents read "Thursday" in the week it
+ * was said, not this week (see Room.meetingDate).
  */
-const ScriptLine = z.object({ speaker: z.string(), text: z.string(), pauseMs: z.number().optional() })
-type ScriptLine = z.infer<typeof ScriptLine>
+export const ScriptLine = z.object({ speaker: z.string(), text: z.string(), pauseMs: z.number().optional() })
+export type ScriptLine = z.infer<typeof ScriptLine>
+export const MeetingScript = z.union([
+  z.array(ScriptLine).transform(lines => ({ lines, meetingDate: undefined })),
+  z.object({
+    meetingDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'meetingDate: YYYY-MM-DD').optional(),
+    lines: z.array(ScriptLine),
+  }),
+])
+export type MeetingScript = z.output<typeof MeetingScript>
 
 /**
- * From src/meeting (dev) and from .mastra/output (the build) alike, the scripts
- * are two levels up; OPENROOM_SCRIPTS_DIR overrides it.
+ * Found relative to this file once it's built, not to the working directory:
+ * `mastra dev` runs it from src/meeting and `mastra build` bundles it into
+ * .mastra/output, and both are two levels below apps/agent, so ../../scripts is
+ * apps/agent/scripts in each. Moving this file or the build output changes
+ * that; OPENROOM_SCRIPTS_DIR overrides it.
  */
 export const SCRIPTS_DIR =
   env.OPENROOM_SCRIPTS_DIR ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../scripts')
 
-/** A script's file, by name only (the request schema allows [a-z0-9-], so never a path). */
+/**
+ * A script's file, by name only (the request schema allows [a-z0-9-], so never a path).
+ * Looks in scripts/, then in scripts/local/: the gitignored folder where
+ * `pnpm replay-room <roomId>` writes scripts made from saved meetings.
+ */
 export function scriptFile(name: string, suffix: '.json' | '.agent.json') {
   if (!/^[a-z0-9-]+$/.test(name)) throw new StartError('Unknown demo script')
-  return path.join(SCRIPTS_DIR, `${name}${suffix}`)
+  const file = path.join(SCRIPTS_DIR, `${name}${suffix}`)
+  const local = path.join(SCRIPTS_DIR, 'local', `${name}${suffix}`)
+  return !existsSync(file) && existsSync(local) ? local : file
 }
 
 /** Read and check a meeting script before anything is created for it. */
-export async function loadScript(name = 'launch-planning'): Promise<ScriptLine[]> {
+export async function loadScript(name = 'launch-planning'): Promise<MeetingScript> {
   let raw: unknown
   try {
     raw = JSON.parse(await readFile(scriptFile(name, '.json'), 'utf8'))
   } catch {
     throw new StartError('Unknown demo script')
   }
-  const lines = z.array(ScriptLine).safeParse(raw)
-  if (!lines.success) throw new StartError('That demo script is broken')
-  return lines.data
+  const script = MeetingScript.safeParse(raw)
+  if (!script.success) throw new StartError('That demo script is broken')
+  return script.data
 }
 
 export class MockMeeting implements MeetingSource {

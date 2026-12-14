@@ -96,7 +96,7 @@ export function toMarkdown(room: Room) {
   return lines.join('\n')
 }
 
-/** Decisions, action items and questions from the live stickies (before the end-of-meeting notes exist). */
+/** Decisions, action items and questions from the live stickies (before the summary exists). */
 function liveOutcomes(by: (k: Note['kind']) => Note[]) {
   const lines: string[] = []
   if (by('decision').length) lines.push('## Decisions', ...by('decision').map(n => `- ${noteText(n)}`), '')
@@ -112,4 +112,11 @@ function liveOutcomes(by: (k: Note['kind']) => Note[]) {
     )
   }
   return lines
+}
+
+/** The day the meeting is on: its meetingDate (a replay keeps the day it was set on), else the day it started. */
+export function meetingDay(room: Pick<Room, 'meetingDate' | 'createdAt'>) {
+  if (!room.meetingDate) return new Date(room.createdAt)
+  const [y, m, d] = room.meetingDate.split('-').map(Number)
+  return new Date(y, m - 1, d)
 }

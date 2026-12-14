@@ -7,7 +7,8 @@ import type { CreateRoomBody, Room, RoomEvent } from '@openroom/shared'
 // same origin: next.config.ts forwards /api/rooms to the agent server
 export const AGENT_URL = '/api'
 
-function reduce(room: Room | null, event: RoomEvent): Room | null {
+/** One event from the agent's stream applied to the room this tab shows (`null` until the snapshot, and once deleted). */
+export function reduceRoom(room: Room | null, event: RoomEvent): Room | null {
   if (event.type === 'snapshot') return event.room
   if (event.type === 'deleted' || !room) return null
   switch (event.type) {
@@ -30,8 +31,8 @@ function reduce(room: Room | null, event: RoomEvent): Room | null {
       return { ...room, activity: [...room.activity, event.activity] }
     case 'suggestion':
       return { ...room, suggestions: [...(room.suggestions ?? []), event.suggestion] }
-    case 'helper':
-      return { ...room, helper: event.helper }
+    case 'teammate':
+      return { ...room, teammate: event.teammate }
     case 'status':
       return { ...room, status: event.status }
     case 'notice':
@@ -58,7 +59,7 @@ export function signInAgain() {
  * open sends `deleted` (`gone: 'deleted'`).
  */
 export function useRoom(roomId: string) {
-  const [room, dispatch] = useReducer(reduce, null)
+  const [room, dispatch] = useReducer(reduceRoom, null)
   const [online, setOnline] = useState(true)
   const [gone, setGone] = useState<'missing' | 'deleted' | null>(null)
 

@@ -3,9 +3,9 @@ import { SummaryContent } from '@openroom/shared'
 import { env } from '../../env.ts'
 
 /**
- * The notes writer (loops/notes.ts). Runs once, when the meeting ends, over the
+ * The notes writer (loops/notes-writer.ts). Runs once, when the meeting ends, over the
  * whole transcript, the stickies the highlighter took during the call and the
- * agenda, and writes the meeting notes people keep: a summary, decisions,
+ * agenda, and writes the summary people keep: an overview, decisions,
  * action items and open questions, deduped and corrected for what changed later
  * in the call.
  */

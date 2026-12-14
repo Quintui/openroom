@@ -5,7 +5,7 @@ import { env } from '../env.ts'
 import type { TeammateRequestContext } from '../mastra/agents/teammate.ts'
 import { rooms } from '../room/store.ts'
 import { anthropicOptions, modelId, timedCall, waited } from './model.ts'
-import { liveNotes, newestFirstFit, noteText, quoted, selectionBlock, text, transcriptParts } from './transcript.ts'
+import { liveNotes, newestFirstFit, noteText, quoted, selectionBlock, text, today, transcriptParts } from './transcript.ts'
 import type { Ask } from './types.ts'
 
 /**
@@ -58,7 +58,7 @@ export async function runTeammate(
     ...latest,
     text(
       [
-        `Today: ${new Date().toISOString().slice(0, 10)}`,
+        today(room),
         ask
           ? [
               `${ask.from} asked you${ask.spoken ? ' out loud, in the call' : ' (typed on the board)'}: ${quoted(ask.from, ask.text)}`,
@@ -79,7 +79,7 @@ export async function runTeammate(
   if (ask) {
     requestContext.set('askedBy', ask.from)
     requestContext.set('asked', ask.text)
-    rooms.setHelper(roomId, 'thinking')
+    rooms.setTeammate(roomId, 'thinking')
   }
   const agent = mastra.getAgentById('teammate')
   const model = await modelId(agent)
@@ -97,15 +97,15 @@ export async function runTeammate(
         if (chunk.type === 'tool-call') tools.push(chunk.payload.toolName)
         // the pages search really returned: `suggest` only keeps links from this list
         if (chunk.type === 'source' && chunk.payload.url) found.set(chunk.payload.url, chunk.payload.title ?? '')
-        if (chunk.type === 'tool-call' && /search/.test(chunk.payload.toolName)) rooms.setHelper(roomId, 'searching')
-        if (chunk.type === 'tool-call' && chunk.payload.toolName === 'suggest') rooms.setHelper(roomId, 'idle')
+        if (chunk.type === 'tool-call' && /search/.test(chunk.payload.toolName)) rooms.setTeammate(roomId, 'searching')
+        if (chunk.type === 'tool-call' && chunk.payload.toolName === 'suggest') rooms.setTeammate(roomId, 'idle')
         if (chunk.type === 'error') throw chunk.payload.error
         if (chunk.type === 'abort') throw new Error('teammate run aborted (timed out)')
       }
       return { result: undefined, usage: await stream.totalUsage, tools }
     }, { ask: ask?.id, waitedMs: waited(ask?.createdAt), lines: room.segments.length })
   } finally {
-    rooms.setHelper(roomId, 'idle')
+    rooms.setTeammate(roomId, 'idle')
   }
 
   // ── apply: `suggest` already posted to the panel; a spoken question gets its answer in the call too ──

@@ -5,7 +5,7 @@ import { env } from '../env.ts'
 import type { BoardRequestContext } from '../mastra/tools/board-tools.ts'
 import { rooms } from '../room/store.ts'
 import { anthropicOptions, modelId, timedCall, waited } from './model.ts'
-import { liveNotes, newestFirstFit, noteText, quoted, selectionBlock, text, transcriptParts } from './transcript.ts'
+import { liveNotes, newestFirstFit, noteText, quoted, selectionBlock, text, today, transcriptParts } from './transcript.ts'
 import type { Ask } from './types.ts'
 
 /**
@@ -62,7 +62,7 @@ export async function runBoardAgent(mastra: Mastra, roomId: string, ask?: Ask) {
     text(
       [
         `Board now: <board>${JSON.stringify(board)}</board>`,
-        `Today: ${new Date().toISOString().slice(0, 10)}`,
+        today(room),
         ask
           ? [`${ask.from} asked you${ask.spoken ? ' out loud' : ' (typed on the board)'}: ${quoted(ask.from, ask.text)}`, selectionBlock(ask.selection)]
               .filter(Boolean)

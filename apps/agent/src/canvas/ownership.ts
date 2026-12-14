@@ -1,4 +1,4 @@
-import { type TLDocument, type TLShape, type TLShapeId } from '@tldraw/tlschema'
+import type { TLDocument, TLShape, TLShapeId } from '@tldraw/tlschema'
 import type { JsonObject } from '@tldraw/utils'
 
 /**

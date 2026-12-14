@@ -55,7 +55,9 @@ export function layoutDiagram(diagram: Diagram): Diagram {
     const col = k % perRow
     const stackH = stack.length * NODE_H + (stack.length - 1) * GAP_Y
     const top = rowTop[row] + (rowHeight[row] - stackH) / 2
-    stack.forEach((node, i) => pos.set(node.id, { x: PAD + col * (NODE_W + GAP_X), y: top + i * (NODE_H + GAP_Y) }))
+    stack.forEach((node, i) => {
+      pos.set(node.id, { x: PAD + col * (NODE_W + GAP_X), y: top + i * (NODE_H + GAP_Y) })
+    })
   })
 
   const columns = Math.min(perRow, rankCount)

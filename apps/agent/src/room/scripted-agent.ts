@@ -111,14 +111,14 @@ export class ScriptedAgent {
     }
     // the teammate: think a moment, then post in the panel
     if (step.suggestions?.length) {
-      rooms.setHelper(this.roomId, 'thinking')
+      rooms.setTeammate(this.roomId, 'thinking')
       await this.wait(2200)
       for (const suggestion of step.suggestions) {
         if (!rooms.get(this.roomId)) return
         rooms.addSuggestion(this.roomId, { ...suggestion, sources: [] })
         await this.wait(400)
       }
-      rooms.setHelper(this.roomId, 'idle')
+      rooms.setTeammate(this.roomId, 'idle')
     }
   }
 

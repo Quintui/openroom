@@ -10,3 +10,6 @@ dist
 
 # saved meetings (local runs)
 .data/
+
+# meeting scripts made from saved meetings (pnpm replay-room): real meetings, never committed
+apps/agent/scripts/local/

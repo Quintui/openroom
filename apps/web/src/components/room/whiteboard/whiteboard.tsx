@@ -22,14 +22,13 @@ import {
 import { TLRemoteSyncError, TLSyncErrorCloseEventReason, useSync } from '@tldraw/sync'
 import 'tldraw/tldraw.css'
 import { ArrowUp, Loader2, Quote, RotateCw, Sparkles } from 'lucide-react'
-import { LIMITS } from '@openroom/shared'
+import { LIMITS, NOTE_COLOR, noteShapeKey } from '@openroom/shared'
 import { Button } from '@/components/ui/button'
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty'
 import { Input } from '@/components/ui/input'
 import { AGENT_URL, askClaude, signInAgain } from '@/lib/use-room'
 import { cn } from '@/lib/utils'
 import { useFocus, type BoardTarget } from '../focus'
-import { PAPER } from '../board-summary'
 import { BoardChrome } from './chrome'
 import { ClaudeMarker } from './marker'
 
@@ -52,7 +51,8 @@ export const CLAUDE = createUserId('claude')
 /** The whiteboard socket, on this same origin (next.config.ts forwards /sync to the agent). */
 const syncUrl = () => `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/sync`
 
-export const noteShapeId = (noteId: string) => createShapeId(`note:${noteId}`)
+/** The sticky Claude drew for a note (the agent's plan names it the same way). */
+export const noteShapeId = (noteId: string) => createShapeId(noteShapeKey(noteId))
 
 /** How the whiteboard socket is doing, for the header's "Reconnecting…" badge. */
 export type BoardState = 'loading' | 'online' | 'offline' | 'error'
@@ -283,11 +283,8 @@ function setupEditor(editor: Editor) {
         ...light,
         background: '#f8f7f4',
         text: '#1f1e1c',
-        yellow: note('yellow', PAPER.idea),
-        'light-green': note('light-green', PAPER.decision),
-        'light-blue': note('light-blue', PAPER.action),
-        'light-violet': note('light-violet', PAPER.question),
-        grey: note('grey', PAPER.number),
+        // the sticky colours Claude uses, painted as paper (NOTE_COLOR in @openroom/shared)
+        ...Object.fromEntries(Object.values(NOTE_COLOR).map(c => [c.tldraw, note(c.tldraw, c.paper)])),
         blue: { ...light.blue, solid: '#3a3834', semi: '#f1efea', frameHeadingStroke: '#3a3834', frameText: '#1f1e1c' },
       } as TLTheme['colors']['light'],
     },
@@ -500,6 +497,7 @@ function SelectionTools() {
     [editor],
   )
   const key = ids.join(',')
+  // biome-ignore lint/correctness/useExhaustiveDependencies: key is the trigger: a new selection starts a fresh ask
   useEffect(() => {
     setOpen(false)
     setText('')

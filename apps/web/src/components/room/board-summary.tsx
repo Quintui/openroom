@@ -1,5 +1,5 @@
 import { ChevronDown, List, Palette } from 'lucide-react'
-import type { Note, Topic } from '@openroom/shared'
+import { NOTE_COLOR, type Note, type Topic } from '@openroom/shared'
 import { Button } from '@/components/ui/button'
 import {
   DropdownMenu,
@@ -12,14 +12,6 @@ import {
 import { noteLine } from '@/lib/format'
 import { useFocus } from './focus'
 import { outcomes } from './meeting-notes'
-
-export const PAPER: Record<Note['kind'], string> = {
-  idea: '#ffe695',
-  decision: '#bcebd7',
-  action: '#c4e1ff',
-  question: '#ded1ff',
-  number: '#ebe7df',
-}
 
 /**
  * The agenda (the topic being discussed now on the button), then decisions /
@@ -87,7 +79,7 @@ export function BoardSummary({ topics, current, notes }: { topics: Topic[]; curr
         <DropdownMenuContent align="end">
           <DropdownMenuGroup>
             <DropdownMenuLabel>Sticky notes</DropdownMenuLabel>
-            {Object.entries(PAPER).map(([label, color]) => (
+            {Object.entries(NOTE_COLOR).map(([label, { paper: color }]) => (
               <div key={label} className="flex items-center gap-2 px-2 py-1 text-sm capitalize">
                 <span className="size-4 rounded-sm" style={{ background: color }} />
                 {label}

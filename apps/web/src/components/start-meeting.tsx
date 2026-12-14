@@ -126,7 +126,7 @@ function LaunchControls() {
             {busy === 'fast' ? <Loader2 className="animate-spin" /> : <FastForward data-icon="inline-start" />} 3× speed
           </Button>
           <span className="h-4 border-l" />
-          <div role="group" aria-label="Claude in the demo" className="flex items-center gap-1 pl-2 text-sm text-muted-foreground">
+          <fieldset aria-label="Claude in the demo" className="flex min-w-0 items-center gap-1 pl-2 text-sm text-muted-foreground">
             Claude
             <Button
               type="button"
@@ -148,7 +148,7 @@ function LaunchControls() {
             >
               Recorded
             </Button>
-          </div>
+          </fieldset>
         </div>
       </FieldGroup>
     </form>

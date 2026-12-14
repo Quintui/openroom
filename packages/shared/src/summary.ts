@@ -1,8 +1,8 @@
 import { z } from 'zod'
 
 /**
- * The meeting notes Claude writes once, at the end of the meeting
- * (apps/agent/src/loops/notes.ts): one pass over the whole transcript and the
+ * The summary the notes writer writes once, at the end of the meeting
+ * (apps/agent/src/loops/notes-writer.ts): one pass over the whole transcript and the
  * live notes, with duplicates merged and decisions the group later reversed
  * left out. Each item points at the transcript lines that support it, so the
  * Notes tab can jump to where it was said.

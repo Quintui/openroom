@@ -162,6 +162,7 @@ function Workspace({ room, online }: { room: Room; online: boolean }) {
               </TabsContent>
             </div>
           </Tabs>
+          {/* biome-ignore lint/a11y/noStaticElementInteractions: catches Escape from the controls inside, to close the panel on narrow screens */}
           <div
             id="conversation"
             className={cn(
@@ -214,7 +215,9 @@ function FlyingQuotes({ notes }: { notes: Note[] }) {
     const fresh = notes.filter(n => !known.has(n.id))
     for (const n of fresh) known.add(n.id)
     if (!fresh.length || matchMedia('(prefers-reduced-motion: reduce)').matches) return
-    requestAnimationFrame(() => fresh.forEach((n, i) => setTimeout(() => fly(n, boardApi.current), i * 160)))
+    requestAnimationFrame(() => {
+      for (const [i, n] of fresh.entries()) setTimeout(() => fly(n, boardApi.current), i * 160)
+    })
   }, [notes, boardApi])
 
   return null
@@ -258,7 +261,7 @@ function fly(note: Note, board: BoardApi | null, tries = 0) {
 
   const DURATION = 950
   const start = performance.now()
-  const ease = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2)
+  const ease = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2)
   const step = (now: number) => {
     const t = Math.min(1, (now - start) / DURATION)
     // the sticky moves while the camera follows: aim at where it is right now

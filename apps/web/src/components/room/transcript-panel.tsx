@@ -20,7 +20,8 @@ import {
   TriangleAlert,
   X,
 } from 'lucide-react'
-import type { Activity, HelperState, Note, Room, Suggestion, TranscriptSegment } from '@openroom/shared'
+import type { Activity, Note, Room, Suggestion, TeammateState, TranscriptSegment } from '@openroom/shared'
+import { buildEntries, type Entry } from '@/lib/entries'
 import { Speaker } from '@/components/people'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -38,52 +39,6 @@ const NOTE_ICON: Record<Note['kind'], LucideIcon> = {
   action: ListTodo,
   question: CircleHelp,
   number: Hash,
-}
-
-type Entry =
-  | { kind: 'turn'; id: string; speaker: string; startMs: number; segments: TranscriptSegment[] }
-  | { kind: 'activity'; id: string; items: Activity[] }
-  | { kind: 'suggestion'; id: string; suggestion: Suggestion }
-
-type ClaudeEvent = { atMs: number } & ({ activity: Activity } | { suggestion: Suggestion })
-
-/**
- * Segments grouped into speaker turns, with Claude slotted in where it
- * happened: board updates (grouped per run) and what it said as a teammate.
- * Cheap to rebuild; the rows below skip re-rendering when their part didn't change.
- */
-function buildEntries(segments: TranscriptSegment[], activity: Activity[], suggestions: Suggestion[]) {
-  const entries: Entry[] = []
-  const events: ClaudeEvent[] = [
-    ...activity.map(a => ({ atMs: a.atMs, activity: a })),
-    ...suggestions.map(s => ({ atMs: s.atMs, suggestion: s })),
-  ].sort((x, y) => x.atMs - y.atMs)
-  let a = 0
-  function pushActivity(until: number) {
-    let items: Activity[] = []
-    function flush() {
-      if (items.length) entries.push({ kind: 'activity', id: `act-${items[0].id}`, items })
-      items = []
-    }
-    while (a < events.length && events[a].atMs <= until) {
-      const e = events[a++]
-      if ('activity' in e) items.push(e.activity)
-      else {
-        flush()
-        entries.push({ kind: 'suggestion', id: `sug-${e.suggestion.id}`, suggestion: e.suggestion })
-      }
-    }
-    flush()
-  }
-  for (const s of segments) {
-    if (!s.final && !s.text) continue // a live draft that was replaced
-    pushActivity(s.startMs)
-    const last = entries.at(-1)
-    if (last?.kind === 'turn' && last.speaker === s.speaker) last.segments.push(s)
-    else entries.push({ kind: 'turn', id: s.id, speaker: s.speaker, startMs: s.startMs, segments: [s] })
-  }
-  pushActivity(Infinity)
-  return entries
 }
 
 const sameItems = <T,>(a: readonly T[], b: readonly T[]) => a.length === b.length && a.every((x, i) => x === b[i])
@@ -120,10 +75,11 @@ export function TranscriptPanel({ room, notes, askable, name, visible, feed, set
   const suggestions = room.suggestions ?? []
   const latest = suggestions.at(-1)
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: entries, notes, teammate and ended are triggers: stay at the bottom whenever the feed grows
   useLayoutEffect(() => {
     const el = scroller.current
     if (visible && feed === 'transcript' && el && live) el.scrollTop = el.scrollHeight
-  }, [entries, notes, room.helper, live, visible, ended, feed])
+  }, [entries, notes, room.teammate, live, visible, ended, feed])
 
   function onScroll() {
     const el = scroller.current
@@ -192,7 +148,7 @@ export function TranscriptPanel({ room, notes, askable, name, visible, feed, set
       <p className="sr-only" aria-live="polite">
         {feed !== 'claude' && latest ? `Claude: ${latest.title}` : ''}
       </p>
-      <HelperLine state={room.helper ?? 'idle'} />
+      <TeammateLine state={room.teammate ?? 'idle'} />
       {askable && <AskBox roomId={room.id} name={name} />}
     </aside>
   )
@@ -283,7 +239,7 @@ function Segment({ segment, notes }: { segment: TranscriptSegment; notes: Note[]
                 variant="outline"
                 className="animate-rise cursor-pointer gap-1 rounded-full bg-background font-normal text-muted-foreground transition-colors hover:border-claude/40 hover:text-foreground"
               >
-                <button
+                <button type="button"
                   onMouseEnter={point}
                   onMouseLeave={() => setFocus(null)}
                   onFocus={point}
@@ -315,9 +271,11 @@ function QuotedText({ text, notes }: { text: string; notes: Note[] }) {
   for (const { note, at } of spans) {
     if (at < cursor) continue // overlapping quotes: keep the first
     const point = () => setFocus({ segmentIds: [note.segmentId], noteId: note.id })
-    parts.push(text.slice(cursor, at))
+    parts.push(<Fragment key={`text-${cursor}`}>{text.slice(cursor, at)}</Fragment>)
     parts.push(
+      // biome-ignore lint/a11y/useSemanticElements: a quote inside running text; a <button> is inline-block and would stop long quotes wrapping with the sentence
       <mark
+        // biome-ignore lint/a11y/noNoninteractiveElementToInteractiveRole: same reason: the highlighted quote is the control
         role="button"
         tabIndex={0}
         onKeyDown={event => {
@@ -340,14 +298,8 @@ function QuotedText({ text, notes }: { text: string; notes: Note[] }) {
     )
     cursor = at + note.quote.length
   }
-  parts.push(text.slice(cursor))
-  return (
-    <>
-      {parts.map((p, i) => (
-        <Fragment key={i}>{p}</Fragment>
-      ))}
-    </>
-  )
+  parts.push(<Fragment key={`text-${cursor}`}>{text.slice(cursor)}</Fragment>)
+  return <>{parts}</>
 }
 
 const ActivityGroup = memo(
@@ -356,7 +308,7 @@ const ActivityGroup = memo(
     const { revealOnBoard } = useFocus()
     return (
       <div className="animate-rise mt-4">
-        <button
+        <button type="button"
           className="flex w-full items-center gap-2 rounded-lg py-1 text-left text-sm text-muted-foreground hover:text-foreground"
           aria-expanded={open}
           onClick={() => setOpen(!open)}
@@ -374,7 +326,7 @@ const ActivityGroup = memo(
           <ul className="mt-1 ml-3 flex flex-col gap-1 border-l pl-4">
             {items.map(a => (
               <li key={a.id}>
-                <button
+                <button type="button"
                   onClick={() => revealOnBoard({ target: a.target, refs: a.refs })}
                   className="text-left text-sm text-muted-foreground hover:text-primary"
                 >
@@ -402,7 +354,7 @@ const SuggestionCard = memo(function SuggestionCard({ suggestion: s }: { suggest
   const { setFocus } = useFocus()
   const { icon: Icon, label } = SUGGESTION[s.kind]
   return (
-    <div
+    <article
       className="animate-rise mt-5 rounded-2xl border border-claude/20 bg-claude-soft/60 p-4"
       onMouseEnter={() => s.segmentIds.length && setFocus({ segmentIds: s.segmentIds })}
       onMouseLeave={() => setFocus(null)}
@@ -440,7 +392,7 @@ const SuggestionCard = memo(function SuggestionCard({ suggestion: s }: { suggest
           </div>
         )}
       </div>
-    </div>
+    </article>
   )
 })
 
@@ -453,7 +405,7 @@ function hostOf(url: string) {
 }
 
 /** What the teammate is doing right now, at the end of the transcript. */
-function HelperLine({ state }: { state: HelperState }) {
+function TeammateLine({ state }: { state: TeammateState }) {
   if (state === 'idle') return null
   return (
     <div role="status" className="animate-rise flex items-center gap-2 px-4 py-2 text-sm text-muted-foreground">
