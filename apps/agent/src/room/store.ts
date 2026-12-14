@@ -4,23 +4,67 @@ import {
   emptyBoard,
   type Activity,
   type AgentStatus,
+  type HelperState,
   type Note,
   type Room,
   type RoomEvent,
+  type RoomSummary,
+  type Suggestion,
   type TranscriptSegment,
 } from '@openroom/shared'
 import { boardOps, type BoardOpName, type OpResult } from './board-ops.ts'
 import { layoutDiagram } from './layout.ts'
+import { loadAll, remove, saveSoon } from './persist.ts'
 
 const shortId = () => randomUUID().slice(0, 8)
 
 /**
- * In-memory rooms. One process, one meeting at a time is plenty for the video.
- * Swap for a real store (Postgres/LibSQL + pub/sub) if it ever needs to scale.
+ * Rooms in memory, saved to disk on every change (room/persist.ts) and loaded
+ * back when the server starts. One process is plenty for a team; swap for
+ * Postgres + pub/sub if it ever needs more than one.
  */
 class RoomStore {
   private rooms = new Map<string, Room>()
   private bus = new EventEmitter().setMaxListeners(0)
+
+  /** Load saved meetings. One that was live when the server stopped can't resume: its bot is gone. */
+  load() {
+    for (const room of loadAll<Room>('rooms')) {
+      room.suggestions ??= []
+      room.helper = 'idle'
+      if (room.status !== 'ended') {
+        room.status = 'ended'
+        room.notice = 'Stopped when the server restarted'
+        this.save(room.id)
+      }
+      this.rooms.set(room.id, room)
+    }
+    if (this.rooms.size) console.log(`[persist] loaded ${this.rooms.size} meetings`)
+  }
+
+  /** Every meeting, newest first. */
+  list(): RoomSummary[] {
+    return [...this.rooms.values()]
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .map(r => ({
+        id: r.id,
+        title: r.title,
+        source: r.source,
+        status: r.status,
+        createdAt: r.createdAt,
+        durationMs: r.segments.findLast(s => s.final)?.startMs ?? 0,
+        participants: r.participants,
+        topics: r.board.topics.map(t => t.title),
+        notes: r.notes.length,
+        decisions: r.notes.filter(n => n.kind === 'decision').length,
+        actions: r.notes.filter(n => n.kind === 'action').length,
+      }))
+  }
+
+  delete(id: string) {
+    this.rooms.delete(id)
+    remove(id)
+  }
 
   create(init: Pick<Room, 'title' | 'meetingUrl' | 'source' | 'agent'>): Room {
     const room: Room = {
@@ -32,9 +76,12 @@ class RoomStore {
       notes: [],
       board: emptyBoard(),
       activity: [],
+      suggestions: [],
+      helper: 'idle',
       createdAt: Date.now(),
     }
     this.rooms.set(room.id, room)
+    this.save(room.id)
     return room
   }
 
@@ -51,13 +98,15 @@ class RoomStore {
   /** Insert or revise a transcript segment (STT engines revise partials). */
   upsertSegment(roomId: string, segment: TranscriptSegment) {
     const room = this.require(roomId)
+    // keep segments in spoken order: STT can finalize them out of order, and a
+    // live draft's start moves as it grows, so an update can move a segment
     const i = room.segments.findIndex(s => s.id === segment.id)
-    if (i === -1) {
-      // keep segments in spoken order: STT can finalize them out of order
-      const at = room.segments.findIndex(s => s.startMs > segment.startMs)
-      if (at === -1) room.segments.push(segment)
-      else room.segments.splice(at, 0, segment)
-    } else room.segments[i] = segment
+    if (i !== -1) room.segments.splice(i, 1)
+    // an emptied live draft (the speaker paused) is just removed
+    const gone = !segment.final && !segment.text
+    const at = room.segments.findIndex(s => s.startMs > segment.startMs)
+    if (!gone && at === -1) room.segments.push(segment)
+    else if (!gone) room.segments.splice(at, 0, segment)
     if (!room.participants.includes(segment.speaker)) {
       room.participants.push(segment.speaker)
       this.emit(roomId, { type: 'participants', participants: room.participants })
@@ -89,10 +138,32 @@ class RoomStore {
     if (result.notes) for (const note of result.notes) this.emit(roomId, { type: 'note', note })
     else this.emit(roomId, { type: 'board', board: room.board })
 
-    const activity: Activity = { id: shortId(), atMs: this.nowMs(room), text: result.text, target: result.target }
+    const activity: Activity = {
+      id: shortId(),
+      atMs: this.nowMs(room),
+      text: result.text,
+      target: result.target,
+      refs: result.refs ?? [],
+    }
     room.activity.push(activity)
     this.emit(roomId, { type: 'activity', activity })
     return { ok: true, changed: true }
+  }
+
+  /** Claude chiming in as a teammate (see agents/teammate.ts). */
+  addSuggestion(roomId: string, s: Omit<Suggestion, 'id' | 'createdAt' | 'atMs'>): Suggestion {
+    const room = this.require(roomId)
+    const full: Suggestion = { ...s, id: shortId(), atMs: this.nowMs(room), createdAt: Date.now() }
+    room.suggestions.push(full)
+    this.emit(roomId, { type: 'suggestion', suggestion: full })
+    return full
+  }
+
+  setHelper(roomId: string, helper: HelperState) {
+    const room = this.require(roomId)
+    if (room.helper === helper) return
+    room.helper = helper
+    this.emit(roomId, { type: 'helper', helper })
   }
 
   setStatus(roomId: string, status: AgentStatus) {
@@ -100,6 +171,13 @@ class RoomStore {
     if (room.status === status) return
     room.status = status
     this.emit(roomId, { type: 'status', status })
+  }
+
+  setNotice(roomId: string, notice?: string) {
+    const room = this.require(roomId)
+    if (room.notice === notice) return
+    room.notice = notice
+    this.emit(roomId, { type: 'notice', notice })
   }
 
   subscribe(roomId: string, listener: (event: RoomEvent) => void) {
@@ -115,6 +193,11 @@ class RoomStore {
 
   private emit(roomId: string, event: RoomEvent) {
     this.bus.emit(roomId, event)
+    this.save(roomId)
+  }
+
+  private save(roomId: string) {
+    saveSoon('rooms', roomId, () => this.rooms.get(roomId))
   }
 }
 

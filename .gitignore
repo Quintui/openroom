@@ -7,3 +7,6 @@ dist
 **/public/fonts/SF-Mono-*
 .DS_Store
 *.tsbuildinfo
+
+# saved meetings (local runs)
+.data/

@@ -1,9 +1,10 @@
 'use client'
 
 import { useState } from 'react'
-import { Check, ChevronDown, Copy, Download, Link2, Loader2, PenLine, Radio } from 'lucide-react'
+import { Check, ChevronsUpDown, Copy, Download, Link2, Loader2, PenLine, Radio } from 'lucide-react'
 import type { Room } from '@openroom/shared'
 import { Avatar, AvatarFallback, AvatarGroup } from '@/components/ui/avatar'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
   DropdownMenu,
@@ -13,7 +14,6 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
-import { Separator } from '@/components/ui/separator'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { clock, initials, meetingNow, toMarkdown } from '@/lib/format'
 import { cn } from '@/lib/utils'
@@ -22,7 +22,7 @@ const STATUS = {
   joining: { label: 'Joining the call', icon: Loader2, spin: true },
   listening: { label: 'Listening', icon: Radio, spin: false },
   thinking: { label: 'Thinking', icon: Loader2, spin: true },
-  drawing: { label: 'Updating the board', icon: PenLine, spin: false },
+  drawing: { label: 'Drawing', icon: PenLine, spin: false },
   ended: { label: 'Meeting ended', icon: Check, spin: false },
 } as const
 
@@ -30,6 +30,7 @@ export function RoomHeader({ room }: { room: Room }) {
   const [copied, setCopied] = useState<string | null>(null)
   const status = STATUS[room.status]
   const live = room.status !== 'ended' && room.status !== 'joining'
+  const busy = room.status === 'thinking' || room.status === 'drawing'
 
   const copy = async (what: string, text: string) => {
     await navigator.clipboard.writeText(text)
@@ -47,22 +48,21 @@ export function RoomHeader({ room }: { room: Room }) {
   }
 
   return (
-    <header className="flex h-14 shrink-0 items-center gap-3 border-b bg-surface px-4">
-      <a href="/" className="flex items-center gap-2 pr-1">
+    <header className="flex h-12 shrink-0 items-center gap-1.5 border-b bg-background px-3">
+      <a href="/" className="flex items-center gap-2 rounded-md px-1.5 py-1 hover:bg-muted" aria-label="openroom home">
         <Logo />
-        <span className="text-[15px] font-semibold tracking-[-0.02em]">openroom</span>
       </a>
-      <Separator orientation="vertical" className="h-5!" />
+      <span className="text-lg font-light text-border">/</span>
 
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
-          <Button variant="ghost" className="h-8 gap-1.5 px-2 text-[15px] font-medium">
+          <Button variant="ghost" className="gap-1.5 px-2 font-medium">
             {room.title}
-            <ChevronDown className="text-ink-3" />
+            <ChevronsUpDown className="text-muted-foreground" />
           </Button>
         </DropdownMenuTrigger>
-        <DropdownMenuContent align="start" className="w-64">
-          <DropdownMenuLabel className="eyebrow">Notes</DropdownMenuLabel>
+        <DropdownMenuContent align="start" className="w-60">
+          <DropdownMenuLabel className="text-xs text-muted-foreground">Meeting notes</DropdownMenuLabel>
           <DropdownMenuItem onSelect={() => void copy('md', toMarkdown(room))}>
             <Copy /> Copy as Markdown
           </DropdownMenuItem>
@@ -83,26 +83,36 @@ export function RoomHeader({ room }: { room: Room }) {
       </DropdownMenu>
 
       {live && (
-        <span className="eyebrow tabular flex items-center gap-1.5 text-ink">
-          <span className="size-2 rounded-full bg-bad" />
-          Live {clock(meetingNow(room.segments))}
-        </span>
+        <Badge variant="outline" className="gap-1.5 rounded-full font-mono font-normal tabular text-muted-foreground">
+          <span className="relative flex size-1.5">
+            <span className="absolute inset-0 animate-ping rounded-full bg-live opacity-60" />
+            <span className="relative size-1.5 rounded-full bg-live" />
+          </span>
+          {clock(meetingNow(room.segments))}
+        </Badge>
       )}
       {room.agent === 'scripted' && (
         <Tooltip>
           <TooltipTrigger asChild>
-            <span className="eyebrow cursor-default rounded-md bg-fill px-1.5 py-0.5 text-ink-2">Replay</span>
+            <Badge variant="secondary" className="cursor-default rounded-full font-normal text-muted-foreground">
+              Replay
+            </Badge>
           </TooltipTrigger>
-          <TooltipContent className="max-w-[260px] text-[13px]">
+          <TooltipContent className="max-w-[260px]">
             A recorded call with a recorded agent run, so it works without an API key and looks the same every time.
           </TooltipContent>
         </Tooltip>
       )}
 
-      <div className="ml-auto flex items-center gap-4">
-        <span className={cn('flex items-center gap-1.5 text-[14px]', room.status === 'ended' ? 'text-good' : 'text-ink-2')}>
-          <status.icon className={cn('size-4', status.spin && 'animate-spin', room.status === 'drawing' && 'text-brand')} />
-          {status.label}
+      <div className="ml-auto flex items-center gap-3">
+        <span
+          className={cn(
+            'flex items-center gap-1.5 text-sm',
+            busy ? 'text-claude' : room.status === 'ended' ? 'text-success' : 'text-muted-foreground',
+          )}
+        >
+          <status.icon className={cn('size-3.5', status.spin && 'animate-spin')} />
+          {room.notice && (room.status === 'joining' || room.status === 'ended') ? room.notice : status.label}
         </span>
 
         {room.participants.length > 0 && (
@@ -110,32 +120,39 @@ export function RoomHeader({ room }: { room: Room }) {
             {room.participants.map(p => (
               <Tooltip key={p}>
                 <TooltipTrigger asChild>
-                  <Avatar size="sm" className="ring-2 ring-surface">
-                    <AvatarFallback className="bg-surface-2 text-[13px] font-medium text-ink">{initials(p)}</AvatarFallback>
+                  <Avatar size="sm" className="ring-2 ring-background">
+                    <AvatarFallback className="text-[11px] font-medium">{initials(p)}</AvatarFallback>
                   </Avatar>
                 </TooltipTrigger>
-                <TooltipContent className="text-[13px]">{p}</TooltipContent>
+                <TooltipContent>{p}</TooltipContent>
               </Tooltip>
             ))}
           </AvatarGroup>
         )}
 
-        <Button variant="outline" size="sm" className="h-8 gap-1.5 border-line-2 bg-surface text-[14px]" onClick={() => void copy('link', location.href)}>
-          {copied === 'link' ? <Check className="text-good" /> : <Link2 />}
-          {copied === 'link' ? 'Copied' : copied === 'md' ? 'Notes copied' : 'Copy board link'}
+        <Button variant="outline" className="shadow-xs" onClick={() => void copy('link', location.href)}>
+          {copied === 'link' ? <Check className="text-success" /> : <Link2 />}
+          {copied === 'link' ? 'Copied' : copied === 'md' ? 'Notes copied' : 'Share'}
         </Button>
       </div>
     </header>
   )
 }
 
-/** A small board with a live dot. */
+/** A black tile with a board line and Claude's dot. */
 export function Logo({ className }: { className?: string }) {
   return (
-    <svg viewBox="0 0 20 20" className={cn('size-5', className)} aria-hidden>
-      <rect x="1.5" y="3" width="17" height="12" rx="3" fill="none" stroke="currentColor" strokeWidth="1.6" />
-      <path d="M5 11.5 L8 8.5 L10.5 10.5 L14.5 6.5" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
-      <circle cx="16" cy="16.5" r="2.5" fill="var(--b-accent-bright)" />
+    <svg viewBox="0 0 24 24" className={cn('size-6', className)} aria-hidden>
+      <rect width="24" height="24" rx="6" fill="var(--primary)" />
+      <path
+        d="M6.5 14.5 L10 11 L12.5 13 L17 8.5"
+        fill="none"
+        stroke="var(--primary-foreground)"
+        strokeWidth="1.8"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <circle cx="17.5" cy="16.5" r="2" fill="var(--claude)" />
     </svg>
   )
 }

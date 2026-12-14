@@ -10,7 +10,7 @@ import { DiagramNodeKind, type ActivityTarget, type Note, type Room } from '@ope
  * the transcript as Claude's activity ("Added Payment queue to the diagram").
  */
 
-export type OpResult = { text: string; target: ActivityTarget; notes?: Note[] } | null
+export type OpResult = { text: string; target: ActivityTarget; refs?: string[]; notes?: Note[] } | null
 type Op<S extends z.ZodTypeAny> = {
   description: string
   input: S
@@ -23,7 +23,7 @@ const kebab = z.string().regex(/^[a-z0-9-]+$/, 'kebab-case id')
 export const boardOps = {
   set_topic: op({
     description:
-      'Say what the meeting is discussing right now. Call it when the topic changes (a new title starts a new agenda item) or to refresh the one-line gist of the current topic.',
+      'Say what the meeting is discussing right now; it shows as "Now discussing" at the top of the board. A new title starts a new agenda item and a new column of stickies, so change the title only when the conversation has really moved on. Keep the title and refresh the gist as the discussion of the topic progresses.',
     input: z.object({
       title: z.string().describe('2–5 words, e.g. "Payments timeouts"'),
       gist: z.string().describe('One sentence, max ~20 words: where the conversation is on this topic right now'),
@@ -41,16 +41,57 @@ export const boardOps = {
     },
   }),
 
+  group_notes: op({
+    description:
+      'Sort sticky notes into labelled columns inside a titled frame. Use it when someone asks to sort, rank, group or cluster stickies, or when a brainstorm has produced 5 or more ideas that clearly fall into groups. Use only note ids from the notes list; unknown ids are dropped. Reuse a cluster id to re-sort it. A note can only be in one cluster, so sorting it here takes it out of any other.',
+    input: z.object({
+      id: kebab.describe('e.g. "launch-risks"'),
+      title: z.string().describe('3–6 words, e.g. "Launch risks, easiest first"'),
+      columns: z
+        .array(z.object({ label: z.string().describe('1–3 words'), noteIds: z.array(z.string()) }))
+        .min(1)
+        .max(5),
+    }),
+    apply: (room, cluster) => {
+      const known = new Set(room.notes.map(n => n.id))
+      const columns = cluster.columns.map(c => ({ ...c, noteIds: c.noteIds.filter(id => known.has(id)) }))
+      const placed = new Set(columns.flatMap(c => c.noteIds))
+      if (!placed.size) throw new Error('group_notes: none of those note ids exist')
+      // a note lives in one cluster: take it out of the others
+      const others = room.board.clusters
+        .filter(c => c.id !== cluster.id)
+        .map(c => ({ ...c, columns: c.columns.map(col => ({ ...col, noteIds: col.noteIds.filter(id => !placed.has(id)) })) }))
+        .filter(c => c.columns.some(col => col.noteIds.length))
+      const existed = room.board.clusters.some(c => c.id === cluster.id)
+      room.board.clusters = [...others, { ...cluster, columns }]
+      return {
+        text: `${existed ? 'Re-sorted' : 'Sorted'} ${placed.size} notes into ${columns.map(c => c.label).join(' · ')}`,
+        target: 'cluster',
+        refs: [cluster.id],
+      }
+    },
+  }),
+
+  remove_cluster: op({
+    description: 'Put the notes of a cluster back in the main notes frame, when the sorting is no longer useful.',
+    input: z.object({ id: z.string().describe('id of an existing cluster') }),
+    apply: (room, { id }) => {
+      const before = room.board.clusters.length
+      room.board.clusters = room.board.clusters.filter(c => c.id !== id)
+      return before === room.board.clusters.length ? null : { text: 'Put the sorted notes back', target: 'cluster', refs: [id] }
+    },
+  }),
+
   upsert_node: op({
     description:
-      'Add a node to the diagram, or update one. Ids are short kebab-case names of the thing ("payments-service"); reuse an id to edit that node.',
+      'Add a node to the meeting\'s one diagram, or update one. Draw a diagram when people talk about how something works or flows: systems and how they talk, the steps of a process, who hands off to whom; most meetings need none. Positions are laid out automatically (steps flow left to right), so only say what the node is. Each box is 200×84 px, about 22 characters per line, so a label longer than the limits below spills out of its box. Ids are short kebab-case names of the thing ("payments-service"); reuse an id to edit that node.',
     input: z.object({
       id: kebab,
-      label: z.string().describe('2–4 words, the words people used'),
+      label: z.string().describe('2–4 words, the words people used; must fit on one line of the box'),
       kind: DiagramNodeKind.describe(
         'step = a step in a process, service = a system/component, store = a database/queue/storage, person = a person or team, external = a third party, decision = a choice point, risk = a known problem',
       ),
-      detail: z.string().optional().describe('Optional 2–6 words under the label, e.g. "40% of timeouts"'),
+      detail: z.string().optional().describe('Optional 2–6 words under the label, e.g. "40% of timeouts"; one line'),
       segmentIds: z.array(z.string()).describe('Transcript segment ids that support this node'),
     }),
     apply: (room, node) => {
@@ -58,21 +99,21 @@ export const boardOps = {
       const i = nodes.findIndex(n => n.id === node.id)
       if (i === -1) {
         nodes.push(node)
-        return { text: `Added ${node.label} to the diagram`, target: 'diagram' }
+        return { text: `Added ${node.label} to the diagram`, target: 'diagram', refs: [node.id] }
       }
       const before = nodes[i]
       nodes[i] = { ...before, ...node }
-      if (before.label !== node.label) return { text: `Renamed ${before.label} to ${node.label}`, target: 'diagram' }
-      if (before.kind !== node.kind && node.kind === 'risk') return { text: `Flagged ${node.label} as a risk`, target: 'diagram' }
-      return { text: `Updated ${node.label}`, target: 'diagram' }
+      if (before.label !== node.label) return { text: `Renamed ${before.label} to ${node.label}`, target: 'diagram', refs: [node.id] }
+      if (before.kind !== node.kind && node.kind === 'risk') return { text: `Flagged ${node.label} as a risk`, target: 'diagram', refs: [node.id] }
+      return { text: `Updated ${node.label}`, target: 'diagram', refs: [node.id] }
     },
   }),
 
   connect: op({
-    description: 'Draw an arrow between two diagram nodes. The same from/to pair again updates its label.',
+    description: 'Draw an arrow between two existing diagram nodes (add them with upsert_node first; an unknown id is an error). The same from/to pair again updates its label.',
     input: z.object({
-      from: z.string(),
-      to: z.string(),
+      from: z.string().describe('id of the node the arrow starts at'),
+      to: z.string().describe('id of the node the arrow points to'),
       label: z.string().optional().describe('1–2 words, e.g. "calls", "enqueue", "then"'),
     }),
     apply: (room, { from, to, label }) => {
@@ -85,29 +126,29 @@ export const boardOps = {
       if (existing) {
         if (existing.label === label) return null
         existing.label = label
-        return { text: `Relabelled ${a.label} → ${b.label}`, target: 'diagram' }
+        return { text: `Relabelled ${a.label} → ${b.label}`, target: 'diagram', refs: [from, to] }
       }
       edges.push({ id, from, to, label })
-      return { text: `Connected ${a.label} → ${b.label}`, target: 'diagram' }
+      return { text: `Connected ${a.label} → ${b.label}`, target: 'diagram', refs: [from, to] }
     },
   }),
 
   disconnect: op({
     description: 'Remove the arrow between two diagram nodes (e.g. when a new step goes in between).',
-    input: z.object({ from: z.string(), to: z.string() }),
+    input: z.object({ from: z.string().describe('node id'), to: z.string().describe('node id') }),
     apply: (room, { from, to }) => {
       const d = room.board.diagram
       const before = d.edges.length
       d.edges = d.edges.filter(e => e.id !== `${from}->${to}`)
       if (before === d.edges.length) return null
       const label = (id: string) => d.nodes.find(n => n.id === id)?.label ?? id
-      return { text: `Removed the arrow ${label(from)} → ${label(to)}`, target: 'diagram' }
+      return { text: `Removed the arrow ${label(from)} → ${label(to)}`, target: 'diagram', refs: [from, to] }
     },
   }),
 
   remove_node: op({
     description: 'Remove a diagram node (and its arrows) that was rejected or is no longer relevant.',
-    input: z.object({ id: z.string() }),
+    input: z.object({ id: z.string().describe('id of an existing node') }),
     apply: (room, { id }) => {
       const d = room.board.diagram
       const node = d.nodes.find(n => n.id === id)
@@ -120,7 +161,7 @@ export const boardOps = {
 
   set_diagram_title: op({
     description: 'Name the diagram (3–6 words), e.g. "New checkout flow".',
-    input: z.object({ title: z.string() }),
+    input: z.object({ title: z.string().describe('3–6 words, in the language people speak') }),
     apply: (room, { title }) => {
       if (room.board.diagram.title === title) return null
       room.board.diagram.title = title
@@ -134,11 +175,19 @@ export const boardOps = {
     input: z.object({
       id: kebab.describe('e.g. "queue-vs-direct"'),
       title: z.string().describe('3–6 words, e.g. "How checkout talks to payments"'),
-      options: z.array(z.object({ label: z.string(), chosen: z.boolean().default(false) })).min(2).max(4),
+      options: z
+        .array(z.object({ label: z.string().describe('1–3 words'), chosen: z.boolean().default(false) }))
+        .min(2)
+        .max(4),
       rows: z
-        .array(z.object({ criterion: z.string(), cells: z.array(z.string().describe('2–6 words')) }))
+        .array(
+          z.object({
+            criterion: z.string().describe('1–3 words'),
+            cells: z.array(z.string().describe('2–6 words')).describe('one per option, in the same order as options'),
+          }),
+        )
         .max(6),
-      segmentIds: z.array(z.string()),
+      segmentIds: z.array(z.string()).describe('Transcript segment ids that support this comparison'),
     }),
     apply: (room, cmp) => {
       const list = room.board.comparisons
@@ -146,18 +195,18 @@ export const boardOps = {
       const chosen = cmp.options.find(o => o.chosen)
       if (i === -1) {
         list.push(cmp)
-        return { text: `Started comparing ${cmp.options.map(o => o.label).join(' vs ')}`, target: 'comparison' }
+        return { text: `Started comparing ${cmp.options.map(o => o.label).join(' vs ')}`, target: 'comparison', refs: [cmp.id] }
       }
       const wasChosen = list[i].options.find(o => o.chosen)
       list[i] = cmp
-      if (chosen && chosen.label !== wasChosen?.label) return { text: `Marked ${chosen.label} as the choice`, target: 'comparison' }
-      return { text: `Updated the comparison “${cmp.title}”`, target: 'comparison' }
+      if (chosen && chosen.label !== wasChosen?.label) return { text: `Marked ${chosen.label} as the choice`, target: 'comparison', refs: [cmp.id] }
+      return { text: `Updated the comparison “${cmp.title}”`, target: 'comparison', refs: [cmp.id] }
     },
   }),
 
   remove_comparison: op({
     description: 'Remove a comparison that is no longer relevant.',
-    input: z.object({ id: z.string() }),
+    input: z.object({ id: z.string().describe('id of an existing comparison') }),
     apply: (room, { id }) => {
       const before = room.board.comparisons.length
       room.board.comparisons = room.board.comparisons.filter(c => c.id !== id)
@@ -171,10 +220,10 @@ export const boardOps = {
     input: z.object({
       id: kebab,
       date: z.string().describe('As people said it, short: "Dec 8", "Thursday", "end of Q1"'),
-      order: z.number().describe('Sort key yyyymmdd; best guess for relative dates'),
+      order: z.number().describe('Sort key yyyymmdd; work out relative dates ("Thursday") from today\'s date in the request'),
       text: z.string().describe('What happens then, 2–6 words'),
-      owner: z.string().optional(),
-      segmentId: z.string(),
+      owner: z.string().optional().describe('Who it\'s on, if someone was named'),
+      segmentId: z.string().describe('Transcript segment id where the date was mentioned'),
     }),
     apply: (room, m) => {
       const list = room.board.milestones
@@ -182,13 +231,13 @@ export const boardOps = {
       if (i === -1) list.push(m)
       else list[i] = m
       list.sort((a, b) => a.order - b.order)
-      return { text: `${i === -1 ? 'Added' : 'Moved'} ${m.date}: ${m.text} on the timeline`, target: 'timeline' }
+      return { text: `${i === -1 ? 'Added' : 'Moved'} ${m.date}: ${m.text} on the timeline`, target: 'timeline', refs: [m.id] }
     },
   }),
 
   remove_milestone: op({
     description: 'Remove a milestone that was cancelled or wrong.',
-    input: z.object({ id: z.string() }),
+    input: z.object({ id: z.string().describe('id of an existing milestone') }),
     apply: (room, { id }) => {
       const before = room.board.milestones.length
       room.board.milestones = room.board.milestones.filter(m => m.id !== id)
@@ -207,7 +256,7 @@ export const boardOps = {
       const note = room.notes.find(n => n.id === noteId && n.kind === 'question')
       if (!note) throw new Error(`resolve_question: no open question ${noteId}`)
       note.answer = { text: answer, segmentId }
-      return { text: 'Marked a question as answered', target: 'notes', notes: [note] }
+      return { text: 'Marked a question as answered', target: 'notes', refs: [note.id], notes: [note] }
     },
   }),
 } as const

@@ -17,5 +17,7 @@ export interface MeetingSource {
 export interface MeetingCallbacks {
   onSegment(segment: TranscriptSegment): void
   onJoined(): void
+  /** a short line on why the bot isn't in yet; undefined clears it */
+  onNotice?(notice: string | undefined): void
   onEnded(): void
 }

@@ -19,5 +19,12 @@
   { "speaker": "Priya", "text": "It's about thirty percent, I checked last week. That's too many to switch off." },
   { "speaker": "Anna", "text": "Then we keep it running until the end of January. Claude, can you draw the new checkout flow?", "pauseMs": 2400 },
   { "speaker": "Priya", "text": "And we should add an alert if the queue backs up for more than five minutes." },
+  { "speaker": "Anna", "text": "Speaking of things breaking, what else could go wrong on launch day? Just throw things out." },
+  { "speaker": "Marcus", "text": "If Stripe has an outage, the queue keeps growing and nobody gets charged." },
+  { "speaker": "Priya", "text": "Apple could reject the build. That happened to us last time." },
+  { "speaker": "Marcus", "text": "The webhook could fire twice, and we'd mark an order as paid twice." },
+  { "speaker": "Priya", "text": "Support doesn't know about the new flow yet, so they can't help anyone." },
+  { "speaker": "Anna", "text": "And people on the old app might see two different checkouts and get confused." },
+  { "speaker": "Anna", "text": "Claude, can you sort these from easiest to hardest to fix?", "pauseMs": 3200 },
   { "speaker": "Anna", "text": "Great. Marcus, you own the alert too. Let's sync again on Thursday." }
 ]

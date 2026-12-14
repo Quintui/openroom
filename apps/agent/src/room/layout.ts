@@ -13,9 +13,9 @@ import { DIAGRAM_NODE, type Diagram, type DiagramEdge, type DiagramNode, type Po
 
 const NODE_W = DIAGRAM_NODE.w
 const NODE_H = DIAGRAM_NODE.h
-const GAP_X = 80 // between ranks, room for an arrow label
-const GAP_Y = 20 // between nodes stacked in one rank
-const ROW_GAP = 64 // between wrapped rows
+const GAP_X = 128 // between ranks, room for an arrow label
+const GAP_Y = 40 // between nodes stacked in one rank
+const ROW_GAP = 96 // between wrapped rows
 const PAD = 12
 const MAX_PER_ROW = 4
 

@@ -42,6 +42,7 @@ export function toTurns(segments: TranscriptSegment[]): Turn[] {
 }
 
 export const NOTE_LABEL: Record<Note['kind'], string> = {
+  idea: 'Idea',
   decision: 'Decision',
   action: 'Action',
   question: 'Question',
@@ -56,6 +57,13 @@ export function toMarkdown(room: Room) {
   if (board.topics.length) {
     lines.push('## Agenda', ...board.topics.map(t => `- **${t.title}**: ${t.gist}`), '')
   }
+  for (const c of board.clusters) {
+    const text = (id: string) => notes.find(n => n.id === id)?.text ?? ''
+    lines.push(`## ${c.title}`, ...c.columns.flatMap(col => [`- **${col.label}**`, ...col.noteIds.map(id => `  - ${text(id)}`)]), '')
+  }
+  const clustered = new Set(board.clusters.flatMap(c => c.columns.flatMap(col => col.noteIds)))
+  const loose = by('idea').filter(n => !clustered.has(n.id))
+  if (loose.length) lines.push('## Ideas', ...loose.map(n => `- ${n.text}`), '')
   if (by('decision').length) lines.push('## Decisions', ...by('decision').map(n => `- ${n.text}`), '')
   if (by('action').length) {
     lines.push(

@@ -3,20 +3,19 @@
 import { useEffect, useReducer, useState } from 'react'
 import type { Room, RoomEvent } from '@openroom/shared'
 
-export const AGENT_URL = process.env.NEXT_PUBLIC_AGENT_URL ?? 'http://localhost:4111'
+// same origin: next.config.ts forwards /api/rooms to the agent server
+export const AGENT_URL = '/api'
 
 function reduce(room: Room | null, event: RoomEvent): Room | null {
   if (event.type === 'snapshot') return event.room
   if (!room) return room
   switch (event.type) {
     case 'segment': {
-      const segments = [...room.segments]
-      const i = segments.findIndex(s => s.id === event.segment.id)
-      if (i === -1) {
-        const at = segments.findIndex(s => s.startMs > event.segment.startMs)
-        if (at === -1) segments.push(event.segment)
-        else segments.splice(at, 0, event.segment)
-      } else segments[i] = event.segment
+      const segments = room.segments.filter(s => s.id !== event.segment.id)
+      if (!event.segment.final && !event.segment.text) return { ...room, segments } // an emptied live draft
+      const at = segments.findIndex(s => s.startMs > event.segment.startMs)
+      if (at === -1) segments.push(event.segment)
+      else segments.splice(at, 0, event.segment)
       return { ...room, segments }
     }
     case 'note': {
@@ -28,8 +27,14 @@ function reduce(room: Room | null, event: RoomEvent): Room | null {
       return { ...room, board: event.board }
     case 'activity':
       return { ...room, activity: [...room.activity, event.activity] }
+    case 'suggestion':
+      return { ...room, suggestions: [...(room.suggestions ?? []), event.suggestion] }
+    case 'helper':
+      return { ...room, helper: event.helper }
     case 'status':
       return { ...room, status: event.status }
+    case 'notice':
+      return { ...room, notice: event.notice }
     case 'participants':
       return { ...room, participants: event.participants }
   }
@@ -57,11 +62,12 @@ export function useRoom(roomId: string) {
   return { room, missing }
 }
 
-export async function askClaude(roomId: string, text: string) {
+/** Ask from the board. `selection` describes what the person selected on the whiteboard ("about this"). */
+export async function askClaude(roomId: string, text: string, selection?: string[]) {
   const res = await fetch(`${AGENT_URL}/rooms/${roomId}/ask`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text, from: 'Board' }),
+    body: JSON.stringify({ text, from: 'Board', selection }),
   })
   if (!res.ok) throw new Error(`Ask failed (${res.status})`)
 }

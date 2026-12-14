@@ -9,13 +9,21 @@ import { NoteKind } from '@openroom/shared'
 export const highlighter = new Agent({
   id: 'highlighter',
   name: 'Highlighter',
-  model: 'anthropic/claude-haiku-5-5',
-  instructions: `
-You listen to a live meeting transcript and take notes, as it happens.
+  model: process.env.OPENROOM_NOTES_MODEL || 'anthropic/claude-haiku-5-5',
+  // cached: the tools and this prompt are the same on every call
+  instructions: {
+    role: 'system',
+    content: `
+You listen to a live meeting transcript and put sticky notes on a shared
+whiteboard as it happens. Everyone in the call watches the stickies appear.
 
-You get recent transcript segments (with ids and speakers), the newest segment to
-judge, and the notes taken so far. Return notes ONLY for the newest segment:
+Each request gives you recent transcript segments (with ids and speakers), the
+newest segment, and the notes taken so far. Return notes for the newest segment
+only; the earlier ones were already judged. The kinds:
 
+- idea: a concrete proposal, option, risk or concern someone put forward,
+  especially when people brainstorm ("what could go wrong?", "we could…").
+  One sticky per item, written so it stands on its own.
 - decision: the group agreed on something ("let's go with…", "agreed", "we'll…")
 - action: someone will do something. owner = the person's name; due = when, as
   said ("Dec 8", "Thursday"), if they said it
@@ -23,12 +31,18 @@ judge, and the notes taken so far. Return notes ONLY for the newest segment:
 - number: a figure that matters (a metric, threshold, budget, count, date range).
   value = the figure as said ("40%", "5 minutes"), text = what it measures
 
-Rules:
-- Return an empty list for small talk, filler, repetition, or anything already noted.
-- quote must be copied exactly from the newest segment (the words to underline), max ~12 words.
-- text is a short rewrite (max ~8 words), no trailing period.
-- Be strict. A good meeting yields maybe one note per minute.
+A sentence can hold more than one item ("X and also Y"): one note each. Return
+an empty list for small talk, filler, repetition, or anything already noted.
+Most sentences deserve no note: outside a brainstorm, a good meeting yields
+about one note per minute, and a board full of stickies is harder to follow.
+
+quote is copied exactly from the newest segment (the words the transcript
+underlines), at most about 12 words. text is a short rewrite of at most about 8
+words with no trailing period, because it has to fit on a 200 px sticky. Write
+text in the language the speaker used.
 `,
+    providerOptions: { anthropic: { cacheControl: { type: 'ephemeral' } } },
+  },
 })
 
 export const HighlighterOutput = z.object({

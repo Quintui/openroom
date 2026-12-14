@@ -70,17 +70,19 @@ export class ScriptedAgent {
       rooms.setStatus(this.roomId, 'drawing')
       for (const [name, input] of step.ops) {
         await rooms.applyOp(this.roomId, name, this.resolveRefs(input))
-        await this.wait(name === 'set_topic' || name === 'set_comparison' ? 600 : 320)
+        await this.wait(name === 'set_topic' || name === 'set_comparison' || name === 'group_notes' ? 900 : 320)
       }
       if (rooms.require(this.roomId).status !== 'ended') rooms.setStatus(this.roomId, 'listening')
     }
   }
 
-  private resolveRefs(input: Record<string, unknown>) {
-    return Object.fromEntries(
-      Object.entries(input).map(([k, v]) =>
-        typeof v === 'string' && v.startsWith('ref:') ? [k, this.refs.get(v.slice(4)) ?? v] : [k, v],
-      ),
-    )
+  /** Swap "ref:<name>" strings (anywhere in the input) for the real note ids. */
+  private resolveRefs(input: unknown): any {
+    if (typeof input === 'string') return input.startsWith('ref:') ? (this.refs.get(input.slice(4)) ?? input) : input
+    if (Array.isArray(input)) return input.map(v => this.resolveRefs(v))
+    if (input && typeof input === 'object') {
+      return Object.fromEntries(Object.entries(input).map(([k, v]) => [k, this.resolveRefs(v)]))
+    }
+    return input
   }
 }
