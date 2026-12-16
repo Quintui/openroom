@@ -205,3 +205,7 @@ CI (`.github/workflows/ci.yml`) runs install, typecheck, lint and test on every 
 **Logs.** Every model call is one JSON line: meeting, loop, model, time, tokens, outcome. They go to stdout and to `<data dir>/logs/<room>.jsonl`. They never contain transcript or board text.
 
 `pnpm dev` in `apps/agent` clears Mastra's cached build of `packages/shared` when it starts. If you change the shared schemas while it runs, restart it.
+
+## License
+
+MIT, see [LICENSE](LICENSE). tldraw has its own licence: it needs a licence key on a real domain (see above).
